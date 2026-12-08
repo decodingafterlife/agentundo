@@ -1,0 +1,28 @@
+# Swift / Xcode
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+
+# Build output
+dist/
+dist.noindex/
+*.app
+*.zip
+*.dmg
+
+# Secrets (never commit)
+*.p12
+*.p8
+*.cer
+.env
+sparkle_private_key*
+
+# internal notes stay local
+CLAUDE.md
+notes/
+.claude/
+
+# macOS
+.DS_Store
