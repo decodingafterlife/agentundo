@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!-- Embedded in the executable's __TEXT,__info_plist section (CREATE_INFOPLIST_SECTION_IN_BINARY). -->
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>AUAgentMachServiceName</key>
+	<string>$(AGENT_MACH_SERVICE)</string>
+	<key>AUClientRequirement</key>
+	<string>$(AGENTUNDO_CLIENT_REQUIREMENT)</string>
+</dict>
+</plist>

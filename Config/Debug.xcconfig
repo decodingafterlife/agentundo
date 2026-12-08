@@ -1,0 +1,4 @@
+#include "Base.xcconfig"
+
+// Debug: Apple Development certificates (personal or paid team).
+AGENTUNDO_CLIENT_CERTIFICATE = anchor apple generic

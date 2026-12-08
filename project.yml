@@ -1,0 +1,134 @@
+name: AgentUndo
+
+options:
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+
+configFiles:
+  Debug: Config/Debug.xcconfig
+  Release: Config/Release.xcconfig
+
+settings:
+  base:
+    # Identifiers. The final product name changes only PRODUCT_SLUG.
+    BUNDLE_ID_PREFIX: io.github.decodingafterlife
+    PRODUCT_SLUG: agentundo
+    APP_BUNDLE_ID: $(BUNDLE_ID_PREFIX).$(PRODUCT_SLUG)
+    AGENT_BUNDLE_ID: $(APP_BUNDLE_ID).agent
+    AGENT_MACH_SERVICE: $(AGENT_BUNDLE_ID)
+    AGENT_EXECUTABLE_NAME: AgentUndoAgent
+    CLI_BUNDLE_ID: $(APP_BUNDLE_ID).cli
+
+    MARKETING_VERSION: 0.1.0
+    CURRENT_PROJECT_VERSION: 1
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    ENABLE_HARDENED_RUNTIME: YES
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    DEAD_CODE_STRIPPING: YES
+  configs:
+    Release:
+      ARCHS: "arm64 x86_64"
+      ONLY_ACTIVE_ARCH: NO
+
+packages:
+  UndoKit:
+    path: UndoKit
+
+targets:
+  AgentUndo:
+    type: application
+    platform: macOS
+    sources:
+      - App/Sources
+    settings:
+      base:
+        PRODUCT_NAME: AgentUndo
+        PRODUCT_BUNDLE_IDENTIFIER: $(APP_BUNDLE_ID)
+        INFOPLIST_FILE: App/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+    dependencies:
+      - package: UndoKit
+        product: UndoIPC
+      - target: AgentUndoAgent
+        embed: true
+        codeSign: false
+        copy:
+          destination: executables
+      - target: AgentUndoCLI
+        embed: true
+        codeSign: false
+        copy:
+          destination: wrapper
+          subpath: Contents/Helpers
+    preBuildScripts:
+      - name: Check Release signing settings
+        script: '"$SRCROOT/scripts/check-release-signing.sh"'
+        inputFiles:
+          - $(SRCROOT)/scripts/check-release-signing.sh
+        basedOnDependencyAnalysis: false
+    postBuildScripts:
+      - name: Write agent launchd plist
+        script: '"$SRCROOT/scripts/write-launch-agent-plist.sh"'
+        inputFiles:
+          - $(SRCROOT)/scripts/write-launch-agent-plist.sh
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Library/LaunchAgents/$(AGENT_BUNDLE_ID).plist
+
+  AgentUndoAgent:
+    type: tool
+    platform: macOS
+    sources:
+      - Agent/Sources
+    settings:
+      base:
+        PRODUCT_NAME: $(AGENT_EXECUTABLE_NAME)
+        PRODUCT_BUNDLE_IDENTIFIER: $(AGENT_BUNDLE_ID)
+        INFOPLIST_FILE: Agent/Info.plist
+        CREATE_INFOPLIST_SECTION_IN_BINARY: YES
+        GENERATE_INFOPLIST_FILE: NO
+        SKIP_INSTALL: YES
+    dependencies:
+      - package: UndoKit
+        product: UndoKit
+    preBuildScripts:
+      - name: Check Release signing settings
+        script: '"$SRCROOT/scripts/check-release-signing.sh"'
+        inputFiles:
+          - $(SRCROOT)/scripts/check-release-signing.sh
+        basedOnDependencyAnalysis: false
+
+  # Target name differs from the product name "agentundo": APFS is case-insensitive, and Xcode's
+  # per-target intermediates folder "agentundo.build" would collide with the app's "AgentUndo.build".
+  AgentUndoCLI:
+    type: tool
+    platform: macOS
+    sources:
+      - CLI/Sources
+    settings:
+      base:
+        PRODUCT_NAME: agentundo
+        PRODUCT_BUNDLE_IDENTIFIER: $(CLI_BUNDLE_ID)
+        INFOPLIST_FILE: CLI/Info.plist
+        CREATE_INFOPLIST_SECTION_IN_BINARY: YES
+        GENERATE_INFOPLIST_FILE: NO
+        SKIP_INSTALL: YES
+    dependencies:
+      - package: UndoKit
+        product: UndoIPC
+
+schemes:
+  AgentUndo:
+    build:
+      targets:
+        AgentUndo: all
+        AgentUndoAgent: all
+        AgentUndoCLI: all
+    run:
+      config: Debug
+    archive:
+      config: Release

@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test-and-build:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Engine tests (UndoKit)
+        run: swift test --package-path UndoKit
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      # CI has no signing team: build unsigned. XPC is covered by the UndoKit tests over an
+      # anonymous listener.
+      - name: Build app, agent and CLI (Debug, unsigned)
+        run: |
+          xcodebuild -project AgentUndo.xcodeproj -scheme AgentUndo -configuration Debug \
+            -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO build
+
+      - name: Check bundle layout
+        run: |
+          app=build/DerivedData/Build/Products/Debug/AgentUndo.app
+          test -x "$app/Contents/MacOS/AgentUndo"
+          test -x "$app/Contents/MacOS/AgentUndoAgent"
+          test -x "$app/Contents/Helpers/agentundo"
+          plutil -lint "$app/Contents/Library/LaunchAgents/"*.agent.plist

@@ -1,0 +1,16 @@
+#!/bin/sh
+# Build phase (app target): writes the agent's launchd plist into
+# AgentUndo.app/Contents/Library/LaunchAgents/, using identifiers from build settings.
+set -eu
+dir="$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Library/LaunchAgents"
+out="$dir/$AGENT_BUNDLE_ID.plist"
+mkdir -p "$dir"
+rm -f "$out"
+pb=/usr/libexec/PlistBuddy
+$pb -c "Add :Label string $AGENT_BUNDLE_ID" "$out" >/dev/null
+$pb -c "Add :BundleProgram string Contents/MacOS/$AGENT_EXECUTABLE_NAME" "$out"
+$pb -c "Add :MachServices dict" "$out"
+$pb -c "Add :MachServices:$AGENT_MACH_SERVICE bool true" "$out"
+$pb -c "Add :AssociatedBundleIdentifiers array" "$out"
+$pb -c "Add :AssociatedBundleIdentifiers:0 string $APP_BUNDLE_ID" "$out"
+plutil -lint "$out" >/dev/null

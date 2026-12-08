@@ -1,0 +1,10 @@
+// Shared settings for all configurations. Identifiers (BUNDLE_ID_PREFIX, PRODUCT_SLUG and the IDs
+// derived from them) are defined in project.yml.
+
+// DEVELOPMENT_TEAM comes from the ignored Local.xcconfig (copy Local.xcconfig.example).
+#include? "Local.xcconfig"
+
+// Code-signing requirement for clients of the agent's XPC service: the app and the CLI, signed by our
+// team. The certificate clause differs per configuration (see Debug/Release.xcconfig).
+AGENTUNDO_CLIENT_IDENTIFIERS = (identifier "$(APP_BUNDLE_ID)" or identifier "$(CLI_BUNDLE_ID)")
+AGENTUNDO_CLIENT_REQUIREMENT = $(AGENTUNDO_CLIENT_CERTIFICATE) and certificate leaf[subject.OU] = "$(DEVELOPMENT_TEAM)" and $(AGENTUNDO_CLIENT_IDENTIFIERS)
