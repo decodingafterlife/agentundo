@@ -4,30 +4,108 @@ on:
   push:
   pull_request:
 
+# A newer push to the same branch (or PR) cancels the run it supersedes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Runner images and Xcode versions are pinned so builds are reproducible. If an image is retired or
+# a pinned Xcode is removed from it, the "Select Xcode" step fails with a clear message: update the
+# matrix from https://github.com/actions/runner-images (images/macos/*-Readme.md).
+# UndoKit's swift-tools-version must stay at or below the oldest Swift here (Xcode 26.3: Swift 6.2).
+#
+# If the xcode-27 label is unavailable (jobs stay queued with no runner, or the image is retired),
+# fall back to macos-26 with the newest Xcode installed on it: change both xcode-27 entries below to
+# `runs-on: macos-26` with that Xcode, and treat it as the release toolchain until xcode-27 returns.
+
 jobs:
-  test-and-build:
-    runs-on: macos-latest
+  undokit-tests:
+    name: UndoKit tests (${{ matrix.runner }}, Xcode ${{ matrix.xcode }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Minimum supported macOS, with the newest Xcode on that image.
+          - runner: macos-15
+            xcode: "26.3"
+          # Current macOS.
+          - runner: macos-26
+            xcode: "26.6"
+          # Release toolchain (same Xcode as local development).
+          - runner: xcode-27
+            xcode: "27.2"
     steps:
       - uses: actions/checkout@v7
 
-      - name: Toolchain
+      - name: Select Xcode ${{ matrix.xcode }}
         run: |
+          app="/Applications/Xcode_${{ matrix.xcode }}.app"
+          if [ ! -d "$app" ]; then
+            echo "::error::$app is not installed on ${{ matrix.runner }}; update the CI matrix."
+            ls -d /Applications/Xcode*.app
+            exit 1
+          fi
+          sudo xcode-select -s "$app/Contents/Developer"
+          sw_vers
           xcodebuild -version
           swift --version
+
+      # SwiftPM dependency checkouts only (not build products), keyed on the resolved versions.
+      - name: Cache SwiftPM dependencies
+        uses: actions/cache@v6
+        with:
+          path: |
+            UndoKit/.build/checkouts
+            UndoKit/.build/repositories
+            ~/Library/Caches/org.swift.swiftpm
+          key: spm-${{ matrix.runner }}-xcode${{ matrix.xcode }}-${{ hashFiles('UndoKit/Package.resolved') }}
+          restore-keys: |
+            spm-${{ matrix.runner }}-xcode${{ matrix.xcode }}-
 
       - name: Engine tests (UndoKit)
         run: swift test --package-path UndoKit
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
+  app-build:
+    name: Build app, agent and CLI (xcode-27, Xcode 27.2)
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Select Xcode 27.2
+        run: |
+          app=/Applications/Xcode_27.2.app
+          if [ ! -d "$app" ]; then
+            echo "::error::$app is not installed on xcode-27; update the CI matrix."
+            exit 1
+          fi
+          sudo xcode-select -s "$app/Contents/Developer"
+          xcodebuild -version
+
+      # Pinned release, verified against its published SHA-256 (also shown by the GitHub release API).
+      - name: Install XcodeGen 2.49.0
+        env:
+          XCODEGEN_VERSION: "2.49.0"
+          XCODEGEN_SHA256: ae5598b33a19ad1e23e775d6648f97375c3529c970905f489358a21055b65e53
+        run: |
+          dir="$RUNNER_TEMP/xcodegen"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/xcodegen.zip" \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          echo "$XCODEGEN_SHA256  $dir/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$dir/xcodegen.zip" -d "$dir"
+          echo "$dir/xcodegen/bin" >> "$GITHUB_PATH"
 
       - name: Generate Xcode project
-        run: xcodegen generate
+        run: |
+          test "$(xcodegen --version)" = "Version: 2.49.0"
+          xcodegen generate
 
       # CI has no signing team: build unsigned. XPC is covered by the UndoKit tests over an
       # anonymous listener.
-      - name: Build app, agent and CLI (Debug, unsigned)
+      - name: Build (Debug, unsigned)
         run: |
           xcodebuild -project AgentUndo.xcodeproj -scheme AgentUndo -configuration Debug \
             -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO build
@@ -38,4 +116,7 @@ jobs:
           test -x "$app/Contents/MacOS/AgentUndo"
           test -x "$app/Contents/MacOS/AgentUndoAgent"
           test -x "$app/Contents/Helpers/agentundo"
-          plutil -lint "$app/Contents/Library/LaunchAgents/"*.agent.plist
+          plist=$(ls "$app/Contents/Library/LaunchAgents/"*.agent.plist)
+          plutil -lint "$plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :RunAtLoad' "$plist")" = true
+          test "$(/usr/libexec/PlistBuddy -c 'Print :KeepAlive' "$plist")" = true

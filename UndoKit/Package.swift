@@ -1,9 +1,10 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
+// Lowest Swift shipped by the CI toolchains: Xcode 26.3 (Swift 6.2), 26.6 (6.3), 27.2 (6.4).
 import PackageDescription
 
 let package = Package(
     name: "UndoKit",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS(.v15)],
     products: [
         // Engine: runs only inside AgentUndoAgent.
         .library(name: "UndoKit", targets: ["UndoKit"]),

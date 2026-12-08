@@ -9,6 +9,9 @@ rm -f "$out"
 pb=/usr/libexec/PlistBuddy
 $pb -c "Add :Label string $AGENT_BUNDLE_ID" "$out" >/dev/null
 $pb -c "Add :BundleProgram string Contents/MacOS/$AGENT_EXECUTABLE_NAME" "$out"
+# Always running from login, restarted if it exits, so the hook never waits for a cold start.
+$pb -c "Add :RunAtLoad bool true" "$out"
+$pb -c "Add :KeepAlive bool true" "$out"
 $pb -c "Add :MachServices dict" "$out"
 $pb -c "Add :MachServices:$AGENT_MACH_SERVICE bool true" "$out"
 $pb -c "Add :AssociatedBundleIdentifiers array" "$out"
