@@ -3,7 +3,8 @@ import os
 import UndoIPC
 
 // agentundo: CLI and Claude Code hook. An XPC client of the agent only.
-// Commands are added by later plan items; see SPEC "CLI".
+// Planned commands: watch, unwatch, list, restore, checkpoint, doctor, hook and hooks install|uninstall,
+// each an XPC request to the agent.
 
 let logger = Logger(subsystem: RuntimeInfo.string("CFBundleIdentifier") ?? "agentundo.cli", category: "main")
 let arguments = Array(CommandLine.arguments.dropFirst())
@@ -14,7 +15,8 @@ func printError(_ message: String) {
 
 switch arguments.first {
 case "hook":
-    // SAFETY rule 4: always exit 0 and print nothing. Implemented in week 2.
+    // The hook must never block or disturb Claude Code: it always exits 0, prints nothing to stdout
+    // and finishes within 200 ms. Implemented in week 2.
     exit(0)
 
 case "--version", "version":

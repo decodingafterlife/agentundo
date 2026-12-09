@@ -19,6 +19,15 @@ concurrency:
 # `runs-on: macos-26` with that Xcode, and treat it as the release toolchain until xcode-27 returns.
 
 jobs:
+  source-check:
+    name: No references to local-only documents
+    # Needs no Xcode: a pinned Linux image is enough and finishes in seconds.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check tracked files
+        run: scripts/check-no-local-notes.sh
+
   undokit-tests:
     name: UndoKit tests (${{ matrix.runner }}, Xcode ${{ matrix.xcode }})
     runs-on: ${{ matrix.runner }}

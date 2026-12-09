@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 /// A checkpoint the hook could not deliver because the agent did not answer in time.
-/// Only these three fields are ever written (see SAFETY rule 4).
+/// Only these three fields are ever written: never a path, command or file content.
 public struct MissedCheckpoint: Codable, Equatable, Sendable {
     public var sessionID: String
     public var time: Date

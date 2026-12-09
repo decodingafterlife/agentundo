@@ -12,8 +12,8 @@ public enum AgentCallError: Error, Equatable, Sendable {
 
 /// Calls the agent over XPC with a hard deadline.
 ///
-/// Each call opens a connection and invalidates it afterwards. The hook relies on `timeout` to never
-/// block Claude Code (DEVELOPMENT rule 5, SAFETY rule 4).
+/// Each call opens a connection and invalidates it afterwards. The hook relies on `timeout` (150 ms)
+/// to never block Claude Code: it must finish within 200 ms even when the agent does not answer.
 public struct AgentClient: Sendable {
     private let makeConnection: @Sendable () -> NSXPCConnection
 

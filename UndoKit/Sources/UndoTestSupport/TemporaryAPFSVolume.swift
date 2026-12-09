@@ -2,7 +2,8 @@ import Darwin
 import Foundation
 import UndoKit
 
-/// A freshly created APFS volume on a sparse disk image, for integration tests (SAFETY rule 8).
+/// A freshly created APFS volume on a sparse disk image, for integration tests: tests never touch
+/// real user folders, and the image is detached and deleted afterwards.
 ///
 /// Layout: `<temp>/agentundo-tests-<pid>-<uuid>/undotest.sparseimage`, mounted (hidden from Finder)
 /// at `<same folder>/volume`. Watched folders and the engine's store live on the same volume, because
