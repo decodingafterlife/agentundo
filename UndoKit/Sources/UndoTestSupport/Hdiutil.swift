@@ -39,12 +39,25 @@ enum Hdiutil {
         dispatchPrecondition(condition: .onQueue(queue))
     }
 
-    /// Runs hdiutil and returns its standard output. Only call inside `perform`.
-    @discardableResult
-    static func runBlocking(_ arguments: [String]) throws -> Data {
+    /// Exit status and output of one command-line tool run.
+    struct ToolResult: Sendable, Equatable {
+        var status: Int32
+        var stdout: String
+        var stderr: String
+
+        init(status: Int32, stdout: String = "", stderr: String = "") {
+            self.status = status
+            self.stdout = stdout
+            self.stderr = stderr
+        }
+    }
+
+    /// Runs `hdiutil`, `diskutil` or `lsof` (by absolute path) and returns its status and output
+    /// whatever the status. Only call inside `perform`.
+    static func runToolBlocking(_ tool: String, _ arguments: [String]) throws -> ToolResult {
         assertOnQueue()
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+        process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = arguments
         let out = Pipe()
         let err = Pipe()
@@ -52,14 +65,29 @@ enum Hdiutil {
         process.standardError = err
         process.standardInput = FileHandle.nullDevice
         try process.run()
+        // stdout first, then stderr: these tools write little to stderr (lsof runs with -w), so the
+        // stderr pipe never fills while stdout is being read.
         let output = out.fileHandleForReading.readDataToEndOfFile()
-        let errors = err.fileHandleForReading.readDataToEndOfFile()
+        let errorData = err.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            throw Failure(arguments: arguments, status: process.terminationStatus,
-                          stderr: String(decoding: errors, as: UTF8.self))
+        return ToolResult(status: process.terminationStatus,
+                          stdout: String(decoding: output, as: UTF8.self),
+                          stderr: String(decoding: errorData, as: UTF8.self))
+    }
+
+    static let hdiutilPath = "/usr/bin/hdiutil"
+    static let diskutilPath = "/usr/sbin/diskutil"
+    static let lsofPath = "/usr/sbin/lsof"
+
+    /// Runs hdiutil and returns its standard output; throws with the exit status and stderr if it
+    /// fails. Only call inside `perform`.
+    @discardableResult
+    static func runBlocking(_ arguments: [String]) throws -> Data {
+        let result = try runToolBlocking(hdiutilPath, arguments)
+        guard result.status == 0 else {
+            throw Failure(arguments: arguments, status: result.status, stderr: result.stderr)
         }
-        return output
+        return Data(result.stdout.utf8)
     }
 
     /// Attached images from `hdiutil info -plist`, retried because hdiutil can fail transiently
@@ -103,16 +131,147 @@ enum Hdiutil {
         try attachedImagesBlocking().contains { $0.imagePath == imagePath }
     }
 
-    /// Detaches, retrying, then forcing. Returns whether the image is gone. Throws if hdiutil info
-    /// cannot tell. Only call inside `perform`.
-    static func detachBlocking(mountPoint: String, imagePath: String) throws -> Bool {
-        for attempt in 0..<3 {
-            _ = try? runBlocking(["detach", mountPoint, "-quiet"])
-            if try !isAttachedBlocking(imagePath: imagePath) { return true }
-            if attempt < 2 { usleep(500_000) }
+    /// A test image that could not be detached: still attached after every attempt, or its device
+    /// was no longer its own. The description lists each attempt with its exit status and stderr,
+    /// the processes holding files on the volume, and `hdiutil info`, so a CI failure explains itself.
+    struct DetachFailure: Error, CustomStringConvertible {
+        let imagePath: String
+        let reason: String
+        let attempts: [String]
+        let holders: [String]
+        let info: String
+
+        var description: String {
+            """
+            could not detach test image \(imagePath): \(reason)
+            attempts:
+            \(attempts.map { "  " + $0 }.joined(separator: "\n"))
+            open files on the volume:
+            \(holders.map { "  " + $0 }.joined(separator: "\n"))
+            hdiutil info:
+            \(info)
+            """
         }
-        _ = try? runBlocking(["detach", mountPoint, "-force", "-quiet"])
-        return try !isAttachedBlocking(imagePath: imagePath)
+    }
+
+    /// What detach needs from the system, injectable so the retry logic can be unit-tested.
+    struct DetachTools {
+        /// Runs a tool given by absolute path.
+        var run: ([String]) throws -> ToolResult
+        var pause: () -> Void
+
+        static var system: DetachTools {
+            DetachTools(run: { try runToolBlocking($0[0], Array($0.dropFirst())) },
+                        pause: { usleep(500_000) })
+        }
+    }
+
+    /// The device to detach: the image's own whole disk (`/dev/diskN`), which ejects its APFS
+    /// container too. Detaching by mount point stops working once the volume is unmounted while the
+    /// disk is still attached ("detach failed - No such file or directory"), so every retry would
+    /// fail; the device works in every state.
+    static func detachTarget(of image: AttachedImage) -> String? {
+        image.devEntries.first { entry in
+            entry.hasPrefix("/dev/disk") && entry.dropFirst("/dev/disk".count).allSatisfy(\.isNumber)
+        }
+    }
+
+    /// Detaches the image at `imagePath` by its disk device: three plain detaches half a second apart,
+    /// then `hdiutil detach -force`, then `diskutil unmountDisk force` followed by `hdiutil detach
+    /// -force`. Returns once the image is no longer attached; throws `DetachFailure` if it still is.
+    ///
+    /// Device numbers are reused as soon as a disk goes away, so a device from an earlier lookup may
+    /// by now belong to another disk. Before every command, `hdiutil info` is read again and the
+    /// device must still belong to `imagePath`; if the image is gone, detach returns without running
+    /// anything more, and if the device belongs to anything else, it throws without detaching.
+    ///
+    /// When a plain detach fails, records what holds the volume (lsof) and, if a later step
+    /// succeeds, writes the attempts to stderr so slow or busy volumes show up in CI logs.
+    /// Only call inside `perform` (or with fake `tools` in tests).
+    static func detachBlocking(imagePath: String, tools: DetachTools = .system) throws {
+        let list = { try attachedImagesBlocking(run: { try runOrThrow(tools, [hdiutilPath] + $0) }) }
+        var attempts: [String] = []
+        var holders: [String] = []
+
+        func failure(_ reason: String, image: AttachedImage?) -> DetachFailure {
+            if holders.isEmpty, let image { holders = whatHolds(image, tools: tools) }
+            let info = (try? tools.run([hdiutilPath, "info"]))?.stdout ?? "(hdiutil info failed)"
+            return DetachFailure(imagePath: imagePath, reason: reason, attempts: attempts,
+                                 holders: holders, info: info)
+        }
+
+        guard var image = try list().first(where: { $0.imagePath == imagePath }) else { return }
+        guard let device = detachTarget(of: image) else {
+            throw failure("no disk device in hdiutil info", image: image)
+        }
+
+        /// Our image as attached now, or nil if it is gone. Throws if `device` is no longer its own.
+        func recheck() throws -> AttachedImage? {
+            let images = try list()
+            let mine = images.first { $0.imagePath == imagePath }
+            if let mine, mine.devEntries.contains(device) { return mine }
+            guard let mine else { return nil }
+            let owner = images.first { $0.devEntries.contains(device) }?.imagePath ?? "no image"
+            throw failure("\(device) now belongs to \(owner), not this image; stopped without detaching",
+                          image: mine)
+        }
+
+        /// Runs one command on `device` after confirming it is still ours. Returns whether the image
+        /// is gone.
+        func attempt(_ tool: String, _ arguments: [String]) throws -> Bool {
+            guard let now = try recheck() else { return true }
+            image = now
+            let result = try tools.run([tool] + arguments)
+            let line = "\((tool as NSString).lastPathComponent) \(arguments.joined(separator: " ")): exit \(result.status)"
+            let stderr = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            attempts.append(stderr.isEmpty ? line : "\(line): \(stderr)")
+            if result.status != 0 {
+                if holders.isEmpty { holders = whatHolds(image, tools: tools) }
+                return false
+            }
+            return try recheck() == nil
+        }
+
+        func detached() {
+            guard attempts.count > 1 else { return }
+            var report = "agentundo tests: detached \(imagePath) after \(attempts.count) attempts\n"
+            report += attempts.map { "  " + $0 + "\n" }.joined()
+            report += holders.map { "  holder: " + $0 + "\n" }.joined()
+            FileHandle.standardError.write(Data(report.utf8))
+        }
+
+        for round in 0..<3 {
+            if try attempt(hdiutilPath, ["detach", device]) { return detached() }
+            if round < 2 { tools.pause() }
+        }
+        if try attempt(hdiutilPath, ["detach", device, "-force"]) { return detached() }
+        if try attempt(diskutilPath, ["unmountDisk", "force", device]) { return detached() }
+        if try attempt(hdiutilPath, ["detach", device, "-force"]) { return detached() }
+        throw failure("still attached after every attempt", image: image)
+    }
+
+    /// Processes with files open on the image's volume, from `lsof <mount point>` (which lists every
+    /// open file on that file system). Never throws: diagnostics must not hide the real error.
+    static func whatHolds(_ image: AttachedImage, tools: DetachTools) -> [String] {
+        guard !image.mountPoints.isEmpty else {
+            return ["(volume not mounted; devices \(image.devEntries.joined(separator: " ")))"]
+        }
+        return image.mountPoints.flatMap { mount -> [String] in
+            guard let result = try? tools.run([lsofPath, "-n", "-P", "-w", "+c", "0", mount]) else {
+                return ["\(mount): lsof could not run"]
+            }
+            let lines = result.stdout.split(separator: "\n").map(String.init)
+            // lsof exits 1 when nothing is open.
+            return lines.isEmpty ? ["\(mount): nothing open (lsof exit \(result.status))"] : lines
+        }
+    }
+
+    private static func runOrThrow(_ tools: DetachTools, _ command: [String]) throws -> Data {
+        let result = try tools.run(command)
+        guard result.status == 0 else {
+            throw Failure(arguments: Array(command.dropFirst()), status: result.status, stderr: result.stderr)
+        }
+        return Data(result.stdout.utf8)
     }
 }
 

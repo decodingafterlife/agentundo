@@ -134,6 +134,206 @@ struct HdiutilWrapperTests {
     }
 }
 
+/// A fake hdiutil, diskutil and lsof, modelling the states seen on real systems: a detach by mount
+/// point fails with "No such file or directory" once the volume is unmounted, even though its disk
+/// is still attached, and device numbers are reused by whatever disk attaches next.
+private final class FakeDiskSystem {
+    static let imagePath = "/nonexistent/agentundo-tests-1-X/undotest.sparseimage"
+    static let mountPoint = "/nonexistent/agentundo-tests-1-X/volume"
+    static let otherImagePath = "/nonexistent/someone-else.dmg"
+
+    var attached = true
+    var mounted = true
+    /// Our image's devices: its whole disk, its APFS container and the volume.
+    var devices = ["/dev/disk9", "/dev/disk10", "/dev/disk10s1"]
+    /// Another attached image's devices, if any.
+    var otherDevices: [String] = []
+    /// Devices of the other image that a command tried to detach or unmount.
+    var touchedOtherDevices: [String] = []
+    /// Plain detaches that unmount the volume but fail to eject the disk.
+    var unmountOnlyDetaches = 0
+    /// Whether every detach fails with "Resource busy".
+    var busy = false
+    /// Whether `diskutil unmountDisk force` clears the busy state.
+    var diskutilFreesVolume = false
+    /// Runs after each detach or diskutil command, to change the system between attempts.
+    var afterCommand: ((FakeDiskSystem) -> Void)?
+    var commands: [[String]] = []
+    var pauses = 0
+
+    var tools: Hdiutil.DetachTools {
+        Hdiutil.DetachTools(run: { self.run($0) }, pause: { self.pauses += 1 })
+    }
+
+    var detachCommands: [String] {
+        commands.filter { $0[0] != Hdiutil.lsofPath && $0.dropFirst() != ["info"] }
+            .map { $0.dropFirst().joined(separator: " ") }
+    }
+
+    func run(_ command: [String]) -> Hdiutil.ToolResult {
+        let arguments = Array(command.dropFirst())
+        if arguments != ["info", "-plist"] { commands.append(command) }
+        switch (command[0], arguments.first) {
+        case (Hdiutil.hdiutilPath, "info"): return arguments.count > 1 ? infoPlist() : .init(status: 0, stdout: "framework : 1")
+        case (Hdiutil.lsofPath, _):
+            return .init(status: 0, stdout: "COMMAND PID USER FD TYPE NAME\nmds_stores 321 root 5r REG \(Self.mountPoint)/.Spotlight-V100")
+        default:
+            let target = command[0] == Hdiutil.diskutilPath ? arguments[2] : arguments[1]
+            let result = command[0] == Hdiutil.diskutilPath ? unmountDisk(target) : detach(target)
+            afterCommand?(self)
+            return result
+        }
+    }
+
+    private func unmountDisk(_ target: String) -> Hdiutil.ToolResult {
+        if otherDevices.contains(target) { touchedOtherDevices.append(target); return .init(status: 0) }
+        if diskutilFreesVolume { busy = false; mounted = false }
+        return .init(status: 0)
+    }
+
+    private func detach(_ target: String) -> Hdiutil.ToolResult {
+        if otherDevices.contains(target) { touchedOtherDevices.append(target); return .init(status: 0) }
+        if target == Self.mountPoint && !mounted {
+            return .init(status: 1, stderr: "hdiutil: detach failed - No such file or directory")
+        }
+        if busy { return .init(status: 16, stderr: "hdiutil: couldn't unmount \"disk9\" - Resource busy") }
+        if unmountOnlyDetaches > 0 {
+            unmountOnlyDetaches -= 1
+            mounted = false
+            return .init(status: 16, stderr: "hdiutil: couldn't eject \"disk9\" - Resource busy")
+        }
+        attached = false
+        mounted = false
+        return .init(status: 0, stdout: "\"disk9\" ejected.")
+    }
+
+    private func infoPlist() -> Hdiutil.ToolResult {
+        var images: [[String: Any]] = []
+        if attached {
+            let entities: [[String: Any]] = devices.map { device in
+                device.hasSuffix("s1") && mounted ? ["dev-entry": device, "mount-point": Self.mountPoint]
+                                                  : ["dev-entry": device]
+            }
+            images.append(["image-path": Self.imagePath, "system-entities": entities])
+        }
+        if !otherDevices.isEmpty {
+            images.append(["image-path": Self.otherImagePath,
+                           "system-entities": otherDevices.map { ["dev-entry": $0] }])
+        }
+        let data = try! PropertyListSerialization.data(
+            fromPropertyList: ["images": images, "framework": "1"], format: .xml, options: 0)
+        return .init(status: 0, stdout: String(decoding: data, as: UTF8.self))
+    }
+}
+
+@Suite("Detaching test images")
+struct DetachTests {
+    @Test("the detach target is the image's whole disk, not a partition or the mount point")
+    func targetIsWholeDisk() {
+        let image = Hdiutil.AttachedImage(imagePath: "/x", mountPoints: ["/m"],
+                                          devEntries: ["/dev/disk9s1", "/dev/disk9", "/dev/disk10"])
+        #expect(Hdiutil.detachTarget(of: image) == "/dev/disk9")
+    }
+
+    @Test("a volume left unmounted but attached by a failed detach is still detached, by its device")
+    func unmountedButAttached() throws {
+        let fake = FakeDiskSystem()
+        fake.unmountOnlyDetaches = 1
+        try Hdiutil.detachBlocking(imagePath: FakeDiskSystem.imagePath, tools: fake.tools)
+        #expect(!fake.attached)
+        #expect(fake.commands.filter { $0[0] == Hdiutil.hdiutilPath }.allSatisfy { $0[2] == "/dev/disk9" })
+    }
+
+    @Test("a busy volume is force-detached after three plain attempts")
+    func busyThenForce() throws {
+        let fake = FakeDiskSystem()
+        fake.busy = true
+        fake.diskutilFreesVolume = true
+        try Hdiutil.detachBlocking(imagePath: FakeDiskSystem.imagePath, tools: fake.tools)
+        #expect(!fake.attached)
+        #expect(fake.detachCommands == ["detach /dev/disk9", "detach /dev/disk9", "detach /dev/disk9",
+                             "detach /dev/disk9 -force", "unmountDisk force /dev/disk9",
+                             "detach /dev/disk9 -force"])
+        #expect(fake.pauses == 2)
+    }
+
+    @Test("an image that stays attached throws with every attempt's status and stderr, lsof and hdiutil info")
+    func failureExplainsItself() throws {
+        let fake = FakeDiskSystem()
+        fake.busy = true
+        let error = try #require(throws: Hdiutil.DetachFailure.self) {
+            try Hdiutil.detachBlocking(imagePath: FakeDiskSystem.imagePath, tools: fake.tools)
+        }
+        #expect(fake.attached)
+        #expect(error.attempts.count == 6)
+        #expect(error.attempts.allSatisfy { $0.contains("exit ") })
+        #expect(error.attempts[0].contains("exit 16") && error.attempts[0].contains("Resource busy"))
+        let text = error.description
+        #expect(text.hasPrefix("could not detach test image \(FakeDiskSystem.imagePath): still attached"))
+        #expect(text.contains("mds_stores 321"))
+        #expect(text.contains("framework : 1"))
+    }
+
+    @Test("a device that changes owner between attempts is never detached")
+    func deviceReassignedWhileOursIsAttached() throws {
+        let fake = FakeDiskSystem()
+        fake.busy = true
+        // After the first failed detach, our image shows up on new devices and /dev/disk9 now
+        // belongs to another image.
+        fake.afterCommand = { fake in
+            fake.devices = ["/dev/disk11", "/dev/disk12", "/dev/disk12s1"]
+            fake.otherDevices = ["/dev/disk9"]
+        }
+        let error = try #require(throws: Hdiutil.DetachFailure.self) {
+            try Hdiutil.detachBlocking(imagePath: FakeDiskSystem.imagePath, tools: fake.tools)
+        }
+        #expect(fake.detachCommands == ["detach /dev/disk9"])
+        #expect(fake.touchedOtherDevices.isEmpty)
+        #expect(error.reason.contains("/dev/disk9 now belongs to \(FakeDiskSystem.otherImagePath)"))
+        #expect(error.attempts.count == 1)
+    }
+
+    @Test("when our image goes away and its device is reused, detach stops without touching the device")
+    func imageGoneAndDeviceReused() throws {
+        let fake = FakeDiskSystem()
+        fake.busy = true
+        fake.afterCommand = { fake in
+            fake.attached = false
+            fake.otherDevices = ["/dev/disk9"]
+        }
+        try Hdiutil.detachBlocking(imagePath: FakeDiskSystem.imagePath, tools: fake.tools)
+        #expect(fake.detachCommands == ["detach /dev/disk9"])
+        #expect(fake.touchedOtherDevices.isEmpty)
+    }
+
+    @Test("ownership is checked again right before the force and diskutil steps")
+    func reassignedBeforeDiskutil() throws {
+        let fake = FakeDiskSystem()
+        fake.busy = true
+        fake.afterCommand = { fake in
+            // The device changes hands right after the first force detach fails.
+            if fake.detachCommands.last == "detach /dev/disk9 -force" {
+                fake.devices = ["/dev/disk11"]
+                fake.otherDevices = ["/dev/disk9"]
+            }
+        }
+        #expect(throws: Hdiutil.DetachFailure.self) {
+            try Hdiutil.detachBlocking(imagePath: FakeDiskSystem.imagePath, tools: fake.tools)
+        }
+        #expect(fake.detachCommands.last == "detach /dev/disk9 -force")
+        #expect(!fake.detachCommands.contains { $0.hasPrefix("unmountDisk") })
+        #expect(fake.touchedOtherDevices.isEmpty)
+    }
+
+    @Test("an image that is not attached needs no detach")
+    func notAttached() throws {
+        let fake = FakeDiskSystem()
+        fake.attached = false
+        try Hdiutil.detachBlocking(imagePath: FakeDiskSystem.imagePath, tools: fake.tools)
+        #expect(fake.commands.isEmpty)
+    }
+}
+
 @Suite("Stale image cleanup when hdiutil fails")
 struct StaleImageCleanupFailureTests {
     private struct FakeFailure: Error {}
@@ -158,7 +358,7 @@ struct StaleImageCleanupFailureTests {
         let report = StaleImageCleanup.runBlocking(
             root: canonicalPath(root.path), isAlive: { _ in false },
             listImages: { throw FakeFailure() },
-            detach: { _, _ in detachCalls += 1; return true })
+            detach: { _ in detachCalls += 1 })
         #expect(detachCalls == 0)
         #expect(FileManager.default.fileExists(atPath: folder.path))
         #expect(report.kept.contains { $0.contains("hdiutil info failed") })
@@ -176,7 +376,7 @@ struct StaleImageCleanupFailureTests {
                 if listings > 1 { throw FakeFailure() }
                 return []
             },
-            detach: { _, _ in true })
+            detach: { _ in })
         #expect(FileManager.default.fileExists(atPath: folder.path))
         #expect(report.removedFolders.isEmpty)
     }
@@ -187,7 +387,7 @@ struct StaleImageCleanupFailureTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let report = StaleImageCleanup.runBlocking(
             root: canonicalPath(root.path), isAlive: { _ in false },
-            listImages: { [] }, detach: { _, _ in true })
+            listImages: { [] }, detach: { _ in })
         #expect(!FileManager.default.fileExists(atPath: folder.path))
         #expect(report.removedFolders.count == 1)
     }

@@ -11,13 +11,11 @@ import UndoKit
 public final class TemporaryAPFSVolume: Sendable {
     public enum Problem: Error, CustomStringConvertible {
         case notAPFS(String)
-        case stillAttached(String)
         case noCurrentVolume
 
         public var description: String {
             switch self {
             case .notAPFS(let type): "test volume is \(type), not APFS"
-            case .stillAttached(let path): "could not detach test image \(path)"
             case .noCurrentVolume: "no temporary APFS volume in scope; add .temporaryAPFSVolume to the suite"
             }
         }
@@ -118,17 +116,15 @@ public final class TemporaryAPFSVolume: Sendable {
     }
 
     /// Detaches the image (retrying, then forcing) and deletes its folder. Throws if the image is
-    /// still attached afterwards, so a leak fails the test instead of passing silently.
+    /// still attached afterwards, so a leak fails the test instead of passing silently; the error
+    /// lists each detach attempt and what held the volume.
     public func destroy() async throws {
         try await Hdiutil.perform { try self.destroyBlocking() }
     }
 
     private func destroyBlocking() throws {
         let path = canonicalPath(imageURL.path)
-        if try Hdiutil.isAttachedBlocking(imagePath: path),
-           try !Hdiutil.detachBlocking(mountPoint: root.path, imagePath: path) {
-            throw Problem.stillAttached(imageURL.path)
-        }
+        try Hdiutil.detachBlocking(imagePath: path)
         if FileManager.default.fileExists(atPath: folder.path) {
             try FileManager.default.removeItem(at: folder)
         }

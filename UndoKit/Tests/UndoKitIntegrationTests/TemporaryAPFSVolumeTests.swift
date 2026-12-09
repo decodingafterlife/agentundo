@@ -100,6 +100,18 @@ struct TemporaryAPFSVolumeLifecycleTests {
         #expect(!FileManager.default.fileExists(atPath: volume.folder.path))
     }
 
+    @Test("a volume with a file still open on it is force-detached and its folder deleted")
+    func destroyWithOpenFile() async throws {
+        let volume = try await TemporaryAPFSVolume.create(sizeMegabytes: 50)
+        let path = try volume.makeScratchDirectory().appendingPathComponent("held").path
+        let fd = open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0o600)
+        #expect(fd >= 0)
+        defer { if fd >= 0 { close(fd) } }
+        try await volume.destroy()
+        #expect(try await !volume.isAttached())
+        #expect(!FileManager.default.fileExists(atPath: volume.folder.path))
+    }
+
     @Test("an image whose owner process died is detached and removed; a live owner's is kept")
     func deadOwnersImageIsCleanedUp() async throws {
         let parent = try makePrivateParent()

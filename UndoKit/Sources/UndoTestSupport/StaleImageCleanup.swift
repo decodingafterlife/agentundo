@@ -71,7 +71,7 @@ public enum StaleImageCleanup {
         return (try? await Hdiutil.perform {
             runBlocking(root: rootPath, isAlive: isAlive,
                         listImages: { try Hdiutil.attachedImagesBlocking() },
-                        detach: { try Hdiutil.detachBlocking(mountPoint: $0, imagePath: $1) })
+                        detach: { try Hdiutil.detachBlocking(imagePath: $0) })
         }) ?? Report(kept: ["cleanup did not run"])
     }
 
@@ -81,7 +81,7 @@ public enum StaleImageCleanup {
         root rootPath: String,
         isAlive: (pid_t) -> Bool,
         listImages: () throws -> [Hdiutil.AttachedImage],
-        detach: (_ mountPoint: String, _ imagePath: String) throws -> Bool,
+        detach: (_ imagePath: String) throws -> Void,
         volumeName nameOf: (String) -> String? = { mount in
             try? URL(fileURLWithPath: mount).resourceValues(forKeys: [.volumeNameKey]).volumeName
         }
@@ -102,10 +102,11 @@ public enum StaleImageCleanup {
                 report.kept.append("\(image.imagePath): volume name is \(name ?? "unknown")")
                 continue
             }
-            if (try? detach(mount, image.imagePath)) == true {
+            do {
+                try detach(image.imagePath)
                 report.detachedImages.append(image.imagePath)
-            } else {
-                report.kept.append("\(image.imagePath): could not detach")
+            } catch {
+                report.kept.append("\(image.imagePath): \(error)")
             }
         }
 
