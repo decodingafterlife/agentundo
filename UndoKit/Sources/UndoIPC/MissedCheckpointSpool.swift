@@ -41,8 +41,7 @@ public enum MissedCheckpointSpool {
 
     /// The spool directory: `~/Library/Application Support/AgentUndo`.
     public static func defaultDirectory() -> URL? {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("AgentUndo", isDirectory: true)
+        AgentUndoDirectories.applicationSupport
     }
 
     /// Appends one record. Never throws and never blocks on anything but local file I/O.

@@ -1,0 +1,140 @@
+import Darwin
+import Foundation
+import Testing
+import UndoKit
+@testable import UndoTestSupport
+
+private func device(of url: URL) throws -> dev_t {
+    var info = stat()
+    guard lstat(url.path, &info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    return info.st_dev
+}
+
+private func clone(_ source: URL, to destination: URL) -> Int32 {
+    clonefile(source.path, destination.path, 0) == 0 ? 0 : errno
+}
+
+/// A PID that belonged to a process which has exited.
+private func deadPID() throws -> pid_t {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+    try process.run()
+    process.waitUntilExit()
+    let pid = process.processIdentifier
+    #expect(!StaleImageCleanup.isProcessAlive(pid))
+    return pid
+}
+
+/// A private parent directory, so these tests never race the process-wide cleanup.
+private func makePrivateParent() throws -> URL {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("agentundo-cleanup-tests-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+    return url
+}
+
+@Suite("Temporary APFS volume", .temporaryAPFSVolume)
+struct TemporaryAPFSVolumeTests {
+    @Test("the volume is a writable APFS volume separate from the temp directory")
+    func isSeparateAPFSVolume() throws {
+        let volume = try TemporaryAPFSVolume.requireCurrent()
+        #expect(volume.fileSystemType == "apfs")
+        #expect(try device(of: volume.root) != device(of: FileManager.default.temporaryDirectory))
+        let dir = try volume.makeScratchDirectory()
+        try Data("hello".utf8).write(to: dir.appendingPathComponent("a.txt"))
+        #expect(try Data(contentsOf: dir.appendingPathComponent("a.txt")) == Data("hello".utf8))
+    }
+
+    @Test("clones work within the volume and fail with EXDEV across volumes")
+    func cloneStaysOnVolume() throws {
+        let volume = try TemporaryAPFSVolume.requireCurrent()
+        let dir = try volume.makeScratchDirectory()
+        let source = dir.appendingPathComponent("source.txt")
+        try Data("data".utf8).write(to: source)
+        #expect(clone(source, to: dir.appendingPathComponent("clone.txt")) == 0)
+
+        let outside = FileManager.default.temporaryDirectory.appendingPathComponent("clone-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: outside) }
+        #expect(clone(source, to: outside) == EXDEV)
+    }
+
+    @Test("engine locations are on the same volume as the watched folders")
+    func engineLocationsShareTheVolume() throws {
+        let volume = try TemporaryAPFSVolume.requireCurrent()
+        let watched = try volume.makeScratchDirectory(named: "watched")
+        let locations = try volume.makeEngineLocations()
+        try FileManager.default.createDirectory(at: locations.storeRoot, withIntermediateDirectories: true)
+        #expect(try device(of: locations.storeRoot) == device(of: watched))
+        #expect(try device(of: locations.spoolDirectory) == device(of: watched))
+        #expect(locations.databaseURL.path.hasPrefix(volume.root.path))
+    }
+
+    @Test("parallel tests each get their own empty directory", arguments: 0..<8)
+    func parallelScratchDirectories(index: Int) throws {
+        let dir = try TemporaryAPFSVolume.requireCurrent().makeScratchDirectory()
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).isEmpty)
+        try Data("\(index)".utf8).write(to: dir.appendingPathComponent("marker"))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == ["marker"])
+    }
+
+    @Test("a live image from another suite in this process survives cleanup")
+    func liveImageSurvivesCleanup() throws {
+        let volume = try TemporaryAPFSVolume.requireCurrent()
+        let report = StaleImageCleanup.run()
+        #expect(!report.detachedImages.contains(volume.imageURL.path))
+        #expect(volume.isAttached)
+        let dir = try volume.makeScratchDirectory()
+        try Data("still here".utf8).write(to: dir.appendingPathComponent("after-cleanup"))
+    }
+}
+
+@Suite("Temporary APFS volume lifecycle")
+struct TemporaryAPFSVolumeLifecycleTests {
+    @Test("destroy detaches the image and deletes its folder")
+    func destroyRemovesEverything() throws {
+        let volume = try TemporaryAPFSVolume.create(sizeMegabytes: 50)
+        #expect(volume.isAttached)
+        try volume.destroy()
+        #expect(!volume.isAttached)
+        #expect(!FileManager.default.fileExists(atPath: volume.folder.path))
+    }
+
+    @Test("an image whose owner process died is detached and removed; a live owner's is kept")
+    func deadOwnersImageIsCleanedUp() throws {
+        let parent = try makePrivateParent()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let stale = try TemporaryAPFSVolume.create(in: parent, ownerPID: try deadPID(), sizeMegabytes: 50)
+        let live = try TemporaryAPFSVolume.create(in: parent, ownerPID: getpid(), sizeMegabytes: 50)
+        defer { try? live.destroy(); try? stale.destroy() }
+
+        let report = StaleImageCleanup.run(root: parent)
+
+        #expect(!stale.isAttached)
+        #expect(!FileManager.default.fileExists(atPath: stale.folder.path))
+        #expect(report.removedFolders.count == 1)
+        #expect(live.isAttached)
+        #expect(FileManager.default.fileExists(atPath: live.folder.path))
+    }
+
+    @Test("a leftover folder of a dead process is removed only if it holds nothing but our files")
+    func leftoverFolders() throws {
+        let parent = try makePrivateParent()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let fm = FileManager.default
+        let pid = try deadPID()
+
+        let ours = parent.appendingPathComponent(StaleImageCleanup.folderName(ownerPID: pid))
+        try fm.createDirectory(at: ours.appendingPathComponent("volume"), withIntermediateDirectories: true)
+        fm.createFile(atPath: ours.appendingPathComponent("undotest.sparseimage").path, contents: Data())
+
+        let foreign = parent.appendingPathComponent(StaleImageCleanup.folderName(ownerPID: pid))
+        try fm.createDirectory(at: foreign, withIntermediateDirectories: true)
+        fm.createFile(atPath: foreign.appendingPathComponent("someone-elses-file").path, contents: Data())
+
+        let report = StaleImageCleanup.run(root: parent)
+
+        #expect(!fm.fileExists(atPath: ours.path))
+        #expect(fm.fileExists(atPath: foreign.appendingPathComponent("someone-elses-file").path))
+        #expect(report.kept.contains { $0.contains("unexpected contents") })
+    }
+}

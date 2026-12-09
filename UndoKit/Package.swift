@@ -23,8 +23,11 @@ let package = Package(
                 .product(name: "GRDB", package: "GRDB.swift"),
             ]
         ),
-        .testTarget(name: "UndoKitTests", dependencies: ["UndoKit", "UndoIPC"]),
-        .testTarget(name: "UndoKitIntegrationTests", dependencies: ["UndoKit"]),
+        // Test-only helpers (temporary APFS volumes, test clock). Not a product: only the test
+        // targets link it.
+        .target(name: "UndoTestSupport", dependencies: ["UndoKit"]),
+        .testTarget(name: "UndoKitTests", dependencies: ["UndoKit", "UndoIPC", "UndoTestSupport"]),
+        .testTarget(name: "UndoKitIntegrationTests", dependencies: ["UndoKit", "UndoTestSupport"]),
     ],
     swiftLanguageModes: [.v6]
 )
