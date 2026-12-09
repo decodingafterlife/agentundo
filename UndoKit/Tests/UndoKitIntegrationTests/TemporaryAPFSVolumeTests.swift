@@ -14,13 +14,14 @@ private func clone(_ source: URL, to destination: URL) -> Int32 {
     clonefile(source.path, destination.path, 0) == 0 ? 0 : errno
 }
 
-/// A PID that belonged to a process which has exited.
-private func deadPID() throws -> pid_t {
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/true")
-    try process.run()
-    process.waitUntilExit()
-    let pid = process.processIdentifier
+/// A PID that belonged to a process which has exited. Awaited, never blocking the concurrency pool.
+private func deadPID() async throws -> pid_t {
+    let pid: pid_t = try await withCheckedThrowingContinuation { continuation in
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        process.terminationHandler = { continuation.resume(returning: $0.processIdentifier) }
+        do { try process.run() } catch { continuation.resume(throwing: error) }
+    }
     #expect(!StaleImageCleanup.isProcessAlive(pid))
     return pid
 }
@@ -78,11 +79,11 @@ struct TemporaryAPFSVolumeTests {
     }
 
     @Test("a live image from another suite in this process survives cleanup")
-    func liveImageSurvivesCleanup() throws {
+    func liveImageSurvivesCleanup() async throws {
         let volume = try TemporaryAPFSVolume.requireCurrent()
-        let report = StaleImageCleanup.run()
+        let report = await StaleImageCleanup.run()
         #expect(!report.detachedImages.contains(volume.imageURL.path))
-        #expect(volume.isAttached)
+        #expect(try await volume.isAttached())
         let dir = try volume.makeScratchDirectory()
         try Data("still here".utf8).write(to: dir.appendingPathComponent("after-cleanup"))
     }
@@ -91,37 +92,38 @@ struct TemporaryAPFSVolumeTests {
 @Suite("Temporary APFS volume lifecycle")
 struct TemporaryAPFSVolumeLifecycleTests {
     @Test("destroy detaches the image and deletes its folder")
-    func destroyRemovesEverything() throws {
-        let volume = try TemporaryAPFSVolume.create(sizeMegabytes: 50)
-        #expect(volume.isAttached)
-        try volume.destroy()
-        #expect(!volume.isAttached)
+    func destroyRemovesEverything() async throws {
+        let volume = try await TemporaryAPFSVolume.create(sizeMegabytes: 50)
+        #expect(try await volume.isAttached())
+        try await volume.destroy()
+        #expect(try await !volume.isAttached())
         #expect(!FileManager.default.fileExists(atPath: volume.folder.path))
     }
 
     @Test("an image whose owner process died is detached and removed; a live owner's is kept")
-    func deadOwnersImageIsCleanedUp() throws {
+    func deadOwnersImageIsCleanedUp() async throws {
         let parent = try makePrivateParent()
         defer { try? FileManager.default.removeItem(at: parent) }
-        let stale = try TemporaryAPFSVolume.create(in: parent, ownerPID: try deadPID(), sizeMegabytes: 50)
-        let live = try TemporaryAPFSVolume.create(in: parent, ownerPID: getpid(), sizeMegabytes: 50)
-        defer { try? live.destroy(); try? stale.destroy() }
+        let stale = try await TemporaryAPFSVolume.create(in: parent, ownerPID: try await deadPID(), sizeMegabytes: 50)
+        let live = try await TemporaryAPFSVolume.create(in: parent, ownerPID: getpid(), sizeMegabytes: 50)
 
-        let report = StaleImageCleanup.run(root: parent)
+        let report = await StaleImageCleanup.run(root: parent)
 
-        #expect(!stale.isAttached)
+        #expect(try await !stale.isAttached())
         #expect(!FileManager.default.fileExists(atPath: stale.folder.path))
         #expect(report.removedFolders.count == 1)
-        #expect(live.isAttached)
+        #expect(try await live.isAttached())
         #expect(FileManager.default.fileExists(atPath: live.folder.path))
+        try await live.destroy()
+        try await stale.destroy()
     }
 
     @Test("a leftover folder of a dead process is removed only if it holds nothing but our files")
-    func leftoverFolders() throws {
+    func leftoverFolders() async throws {
         let parent = try makePrivateParent()
         defer { try? FileManager.default.removeItem(at: parent) }
         let fm = FileManager.default
-        let pid = try deadPID()
+        let pid = try await deadPID()
 
         let ours = parent.appendingPathComponent(StaleImageCleanup.folderName(ownerPID: pid))
         try fm.createDirectory(at: ours.appendingPathComponent("volume"), withIntermediateDirectories: true)
@@ -131,7 +133,7 @@ struct TemporaryAPFSVolumeLifecycleTests {
         try fm.createDirectory(at: foreign, withIntermediateDirectories: true)
         fm.createFile(atPath: foreign.appendingPathComponent("someone-elses-file").path, contents: Data())
 
-        let report = StaleImageCleanup.run(root: parent)
+        let report = await StaleImageCleanup.run(root: parent)
 
         #expect(!fm.fileExists(atPath: ours.path))
         #expect(fm.fileExists(atPath: foreign.appendingPathComponent("someone-elses-file").path))

@@ -2,6 +2,10 @@ import Darwin
 import Foundation
 
 /// Minimal wrapper around /usr/bin/hdiutil for test disk images.
+///
+/// Every hdiutil invocation in this process runs one at a time on a private serial queue and is
+/// awaited from async code. hdiutil can block for seconds (a slow detach took 10 s on CI); running it
+/// on Swift concurrency's cooperative pool starves every other test in the process.
 enum Hdiutil {
     struct Failure: Error, CustomStringConvertible {
         let arguments: [String]
@@ -21,8 +25,24 @@ enum Hdiutil {
         var devEntries: [String]
     }
 
+    static let queueLabel = "io.github.decodingafterlife.agentundo.tests.hdiutil"
+    private static let queue = DispatchQueue(label: queueLabel)
+
+    /// Runs blocking hdiutil work on the private queue and awaits the result.
+    static func perform<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async { continuation.resume(with: Result { try body() }) }
+        }
+    }
+
+    static func assertOnQueue() {
+        dispatchPrecondition(condition: .onQueue(queue))
+    }
+
+    /// Runs hdiutil and returns its standard output. Only call inside `perform`.
     @discardableResult
-    static func run(_ arguments: [String]) throws -> Data {
+    static func runBlocking(_ arguments: [String]) throws -> Data {
+        assertOnQueue()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
         process.arguments = arguments
@@ -42,16 +62,29 @@ enum Hdiutil {
         return output
     }
 
-    static func plist(_ arguments: [String]) throws -> [String: Any] {
-        let data = try run(arguments + ["-plist"])
-        guard let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
-            throw Failure(arguments: arguments, status: 0, stderr: "output is not a dictionary plist")
+    /// Attached images from `hdiutil info -plist`, retried because hdiutil can fail transiently
+    /// while other images are attached or detached. Throws rather than ever reporting "none".
+    /// Only call inside `perform` (or with a fake `run` in tests).
+    static func attachedImagesBlocking(
+        attempts: Int = 3,
+        retryDelay: useconds_t = 300_000,
+        run: ([String]) throws -> Data = { try runBlocking($0) }
+    ) throws -> [AttachedImage] {
+        var lastError: Error = Failure(arguments: ["info"], status: -1, stderr: "not run")
+        for attempt in 0..<attempts {
+            do {
+                let data = try run(["info", "-plist"])
+                guard let plist = try PropertyListSerialization.propertyList(from: data, format: nil)
+                    as? [String: Any], plist["images"] != nil || plist["framework"] != nil else {
+                    throw Failure(arguments: ["info", "-plist"], status: 0, stderr: "unexpected output")
+                }
+                return parseInfo(plist)
+            } catch {
+                lastError = error
+                if attempt < attempts - 1 { usleep(retryDelay) }
+            }
         }
-        return plist
-    }
-
-    static func attachedImages() throws -> [AttachedImage] {
-        parseInfo(try plist(["info"]))
+        throw lastError
     }
 
     static func parseInfo(_ info: [String: Any]) -> [AttachedImage] {
@@ -64,6 +97,22 @@ enum Hdiutil {
                 mountPoints: entities.compactMap { ($0["mount-point"] as? String).map(canonicalPath) },
                 devEntries: entities.compactMap { $0["dev-entry"] as? String })
         }
+    }
+
+    static func isAttachedBlocking(imagePath: String) throws -> Bool {
+        try attachedImagesBlocking().contains { $0.imagePath == imagePath }
+    }
+
+    /// Detaches, retrying, then forcing. Returns whether the image is gone. Throws if hdiutil info
+    /// cannot tell. Only call inside `perform`.
+    static func detachBlocking(mountPoint: String, imagePath: String) throws -> Bool {
+        for attempt in 0..<3 {
+            _ = try? runBlocking(["detach", mountPoint, "-quiet"])
+            if try !isAttachedBlocking(imagePath: imagePath) { return true }
+            if attempt < 2 { usleep(500_000) }
+        }
+        _ = try? runBlocking(["detach", mountPoint, "-force", "-quiet"])
+        return try !isAttachedBlocking(imagePath: imagePath)
     }
 }
 

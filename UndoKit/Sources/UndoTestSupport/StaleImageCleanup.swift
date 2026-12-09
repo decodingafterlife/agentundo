@@ -17,7 +17,7 @@ public enum StaleImageCleanup {
     public struct Report: Sendable, Equatable {
         public var detachedImages: [String] = []
         public var removedFolders: [String] = []
-        /// Stale folders left in place because they could not be cleaned safely, with the reason.
+        /// Stale images or folders left in place because they could not be cleaned safely, with the reason.
         public var kept: [String] = []
     }
 
@@ -61,31 +61,62 @@ public enum StaleImageCleanup {
     }
 
     /// Detaches stale images and removes stale folders under `root`. Never throws: problems are
-    /// reported in `kept`.
+    /// reported in `kept`. Runs on the hdiutil queue, never on the Swift concurrency pool.
     @discardableResult
     public static func run(
         root: URL = FileManager.default.temporaryDirectory,
-        isAlive: (pid_t) -> Bool = isProcessAlive
+        isAlive: @escaping @Sendable (pid_t) -> Bool = isProcessAlive
+    ) async -> Report {
+        let rootPath = canonicalPath(root.path)
+        return (try? await Hdiutil.perform {
+            runBlocking(root: rootPath, isAlive: isAlive,
+                        listImages: { try Hdiutil.attachedImagesBlocking() },
+                        detach: { try Hdiutil.detachBlocking(mountPoint: $0, imagePath: $1) })
+        }) ?? Report(kept: ["cleanup did not run"])
+    }
+
+    /// The cleanup itself, with hdiutil injected so the failure paths can be unit-tested.
+    /// If the attached images cannot be listed, nothing is detached or deleted.
+    static func runBlocking(
+        root rootPath: String,
+        isAlive: (pid_t) -> Bool,
+        listImages: () throws -> [Hdiutil.AttachedImage],
+        detach: (_ mountPoint: String, _ imagePath: String) throws -> Bool,
+        volumeName nameOf: (String) -> String? = { mount in
+            try? URL(fileURLWithPath: mount).resourceValues(forKeys: [.volumeNameKey]).volumeName
+        }
     ) -> Report {
         var report = Report()
-        let rootPath = canonicalPath(root.path)
+        let attached: [Hdiutil.AttachedImage]
+        do {
+            attached = try listImages()
+        } catch {
+            report.kept.append("hdiutil info failed, nothing cleaned: \(error)")
+            return report
+        }
 
-        let attached = (try? Hdiutil.attachedImages()) ?? []
         for image in staleImages(attached, root: rootPath, isAlive: isAlive) {
             let mount = image.mountPoints[0]
-            let name = try? URL(fileURLWithPath: mount).resourceValues(forKeys: [.volumeNameKey]).volumeName
+            let name = nameOf(mount)
             guard name == volumeName else {
                 report.kept.append("\(image.imagePath): volume name is \(name ?? "unknown")")
                 continue
             }
-            if detach(mountPoint: mount, imagePath: image.imagePath) {
+            if (try? detach(mount, image.imagePath)) == true {
                 report.detachedImages.append(image.imagePath)
             } else {
                 report.kept.append("\(image.imagePath): could not detach")
             }
         }
 
-        let stillAttached = Set(((try? Hdiutil.attachedImages()) ?? []).map(\.imagePath))
+        // Re-list: a folder is only deleted when its image is known not to be attached.
+        let stillAttached: Set<String>
+        do {
+            stillAttached = Set(try listImages().map(\.imagePath))
+        } catch {
+            report.kept.append("hdiutil info failed, no folders removed: \(error)")
+            return report
+        }
         let children = (try? FileManager.default.contentsOfDirectory(atPath: rootPath)) ?? []
         for child in children {
             guard let pid = ownerPID(ofFolderNamed: child), !isAlive(pid) else { continue }
@@ -102,20 +133,6 @@ public enum StaleImageCleanup {
             }
         }
         return report
-    }
-
-    /// Detaches, retrying, then forcing. Returns whether the image is gone from `hdiutil info`.
-    static func detach(mountPoint: String, imagePath: String) -> Bool {
-        func isAttached() -> Bool {
-            ((try? Hdiutil.attachedImages()) ?? []).contains { $0.imagePath == imagePath }
-        }
-        for attempt in 0..<3 {
-            _ = try? Hdiutil.run(["detach", mountPoint, "-quiet"])
-            if !isAttached() { return true }
-            if attempt < 2 { usleep(500_000) }
-        }
-        _ = try? Hdiutil.run(["detach", mountPoint, "-force", "-quiet"])
-        return !isAttached()
     }
 
     /// The folder holds nothing but our image file and our (empty) mount directory.

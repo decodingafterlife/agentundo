@@ -17,16 +17,16 @@ public struct TemporaryAPFSVolumeTrait: SuiteTrait, TestTrait, TestScoping {
         for test: Test, testCase: Test.Case?,
         performing function: @Sendable () async throws -> Void
     ) async throws {
-        let volume = try TemporaryAPFSVolume.create(sizeMegabytes: sizeMegabytes)
+        let volume = try await TemporaryAPFSVolume.create(sizeMegabytes: sizeMegabytes)
         do {
             try await TemporaryAPFSVolume.$current.withValue(volume) {
                 try await function()
             }
         } catch {
-            try? volume.destroy()
+            try? await volume.destroy()
             throw error
         }
-        try volume.destroy()
+        try await volume.destroy()
     }
 }
 
