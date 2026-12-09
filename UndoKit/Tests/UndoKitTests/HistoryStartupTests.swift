@@ -294,3 +294,31 @@ struct HistoryStartupTests {
         try await journal.close()
     }
 }
+
+@Suite("Store file removal")
+struct StoreFileRemovalTests {
+    @Test("removing an interrupted snapshot's tree deletes symlinks as links and never follows them")
+    func removeTreeDoesNotFollowSymlinks() throws {
+        let temp = try TemporaryLocations()
+        let manager = FileManager.default
+        let outside = temp.root.appendingPathComponent("outside", isDirectory: true)
+        try manager.createDirectory(at: outside, withIntermediateDirectories: false)
+        try Data("keep".utf8).write(to: outside.appendingPathComponent("precious.txt"))
+
+        let tree = temp.root.appendingPathComponent("tree", isDirectory: true)
+        try manager.createDirectory(at: tree.appendingPathComponent("a/b"), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: tree.appendingPathComponent("a/b/file.txt"))
+        try Data("y".utf8).write(to: tree.appendingPathComponent("top.txt"))
+        #expect(symlink(outside.path, tree.appendingPathComponent("a/link-to-dir").path) == 0)
+        #expect(symlink(outside.path + "/precious.txt", tree.appendingPathComponent("link-to-file").path) == 0)
+
+        try StoreFiles.removeTreeBlocking(tree.path)
+        #expect(!manager.fileExists(atPath: tree.path))
+        #expect(try Data(contentsOf: outside.appendingPathComponent("precious.txt")) == Data("keep".utf8))
+        // Gone already: fine. A file where a directory is expected: refused.
+        try StoreFiles.removeTreeBlocking(tree.path)
+        #expect(throws: StoreFiles.Problem.notADirectory(outside.path + "/precious.txt")) {
+            try StoreFiles.removeTreeBlocking(outside.path + "/precious.txt")
+        }
+    }
+}

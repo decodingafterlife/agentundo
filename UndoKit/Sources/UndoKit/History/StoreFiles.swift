@@ -119,9 +119,27 @@ public enum StoreFiles {
             throw Problem.system("lstat", path: path, errno: errno)
         }
         guard info.st_mode & S_IFMT == S_IFDIR else { throw Problem.notADirectory(path) }
-        // removefile deletes symlinks themselves, never their targets.
-        guard removefile(path, nil, removefile_flags_t(REMOVEFILE_RECURSIVE)) == 0 else {
-            throw Problem.system("removefile", path: path, errno: errno)
+        try removeContentsBlocking(path)
+    }
+
+    /// Deletes a directory and everything in it. Entries are examined with `lstat`, so a symlink is
+    /// deleted as a link and never followed. (Not `removefile`: older SDKs do not expose it to Swift.)
+    private static func removeContentsBlocking(_ directory: String) throws {
+        for name in try namesBlocking(in: directory) ?? [] {
+            let path = directory + "/" + name
+            var info = stat()
+            guard lstat(path, &info) == 0 else {
+                if errno == ENOENT { continue }
+                throw Problem.system("lstat", path: path, errno: errno)
+            }
+            if info.st_mode & S_IFMT == S_IFDIR {
+                try removeContentsBlocking(path)
+            } else if unlink(path) != 0 && errno != ENOENT {
+                throw Problem.system("unlink", path: path, errno: errno)
+            }
+        }
+        guard rmdir(directory) == 0 || errno == ENOENT else {
+            throw Problem.system("rmdir", path: directory, errno: errno)
         }
     }
 
