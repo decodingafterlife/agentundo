@@ -158,11 +158,14 @@ struct HistoryScaleTests {
             (\(result?.removedEntries ?? 0) entries, \(result?.deletableStoredPaths.count ?? 0) copies)
             """
         FileHandle.standardError.write(Data((report + "\n").utf8))
-        // Generous limits for slow CI runners; the query plans above are the real guarantee.
-        #expect(percentile(lookups, 0.95) < 5, "\(report)")
-        #expect(percentile(lookupsAtTime, 0.95) < 5, "\(report)")
-        #expect(trees.max()! < 50, "\(report)")
-        #expect(sessions.max()! < 50, "\(report)")
-        #expect(prune < 2000, "\(report)")
+        // The query plans above are the real guarantee and stay strict everywhere. The time limits
+        // are strict on a developer Mac and 5x looser on CI (GitHub Actions sets CI=true), where
+        // shared runners are slow and uneven.
+        let slack: Double = ProcessInfo.processInfo.environment["CI"] == "true" ? 5 : 1
+        #expect(percentile(lookups, 0.95) < 5 * slack, "\(report)")
+        #expect(percentile(lookupsAtTime, 0.95) < 5 * slack, "\(report)")
+        #expect(trees.max()! < 50 * slack, "\(report)")
+        #expect(sessions.max()! < 50 * slack, "\(report)")
+        #expect(prune < 2000 * slack, "\(report)")
     }
 }
