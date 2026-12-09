@@ -5,6 +5,7 @@ import Testing
 /// volume and run in parallel, so each should work in its own `makeScratchDirectory()`.
 public struct TemporaryAPFSVolumeTrait: SuiteTrait, TestTrait, TestScoping {
     let sizeMegabytes: Int
+    var caseSensitive = false
 
     public var isRecursive: Bool { false }
 
@@ -17,7 +18,7 @@ public struct TemporaryAPFSVolumeTrait: SuiteTrait, TestTrait, TestScoping {
         for test: Test, testCase: Test.Case?,
         performing function: @Sendable () async throws -> Void
     ) async throws {
-        let volume = try await TemporaryAPFSVolume.create(sizeMegabytes: sizeMegabytes)
+        let volume = try await TemporaryAPFSVolume.create(sizeMegabytes: sizeMegabytes, caseSensitive: caseSensitive)
         do {
             try await TemporaryAPFSVolume.$current.withValue(volume) {
                 try await function()
@@ -34,5 +35,7 @@ extension Trait where Self == TemporaryAPFSVolumeTrait {
     /// A temporary APFS volume for the suite or test (200 MB sparse image).
     public static var temporaryAPFSVolume: Self { .init(sizeMegabytes: 200) }
 
-    public static func temporaryAPFSVolume(sizeMegabytes: Int) -> Self { .init(sizeMegabytes: sizeMegabytes) }
+    public static func temporaryAPFSVolume(sizeMegabytes: Int = 200, caseSensitive: Bool = false) -> Self {
+        .init(sizeMegabytes: sizeMegabytes, caseSensitive: caseSensitive)
+    }
 }

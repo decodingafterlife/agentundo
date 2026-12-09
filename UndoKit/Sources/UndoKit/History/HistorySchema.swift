@@ -1,0 +1,126 @@
+import GRDB
+
+/// The history database schema. One migration per schema change; a migration is never edited once
+/// it has shipped.
+enum HistorySchema {
+    /// `PRAGMA application_id` of our database files ("AUnd").
+    static let applicationID: Int32 = 0x4155_6E64
+
+    static var migrator: DatabaseMigrator {
+        var migrator = DatabaseMigrator()
+        migrator.registerMigration("v1", migrate: v1)
+        return migrator
+    }
+
+    /// Index names, so tests can check that each query uses the index meant for it.
+    enum Index {
+        static let snapshotsByFolderTime = "snapshots_by_folder_time"
+        static let snapshotsByTime = "snapshots_by_time"
+        static let snapshotsBySession = "snapshots_by_session"
+        static let entriesBySnapshot = "entries_by_snapshot"
+        static let entriesByPath = "entries_by_path"
+        static let entriesCurrent = "entries_current"
+        static let entriesBySuperseded = "entries_by_superseded"
+        static let entriesByStoredPath = "entries_by_stored_path"
+    }
+
+    private static func v1(_ db: Database) throws {
+        try db.execute(sql: "PRAGMA application_id = \(applicationID)")
+        try db.execute(sql: """
+            CREATE TABLE meta (
+              key TEXT PRIMARY KEY NOT NULL,
+              value TEXT NOT NULL
+            ) STRICT;
+
+            CREATE TABLE folders (
+              id INTEGER PRIMARY KEY,
+              uuid TEXT NOT NULL UNIQUE,
+              path TEXT NOT NULL,
+              root_key TEXT NOT NULL UNIQUE,
+              device_uuid TEXT,
+              case_sensitive INTEGER NOT NULL CHECK (case_sensitive IN (0, 1)),
+              added_at INTEGER NOT NULL,
+              ignore_rules TEXT,
+              paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
+              last_event_id INTEGER
+            ) STRICT;
+
+            CREATE TABLE snapshots (
+              id INTEGER PRIMARY KEY,
+              uuid TEXT NOT NULL UNIQUE,
+              folder_id INTEGER REFERENCES folders(id) ON DELETE RESTRICT,
+              created_at INTEGER NOT NULL,
+              trigger TEXT NOT NULL CHECK (trigger IN
+                ('baseline', 'change', 'checkpoint', 'before_restore', 'missed_checkpoint')),
+              label TEXT,
+              session_id TEXT,
+              agent TEXT
+            ) STRICT;
+            CREATE INDEX \(Index.snapshotsByFolderTime) ON snapshots(folder_id, created_at);
+            CREATE INDEX \(Index.snapshotsByTime) ON snapshots(created_at);
+            CREATE INDEX \(Index.snapshotsBySession) ON snapshots(session_id, id) WHERE session_id IS NOT NULL;
+
+            CREATE TABLE entries (
+              id INTEGER PRIMARY KEY,
+              snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE RESTRICT,
+              folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE RESTRICT,
+              rel_path TEXT NOT NULL,
+              path_key TEXT NOT NULL,
+              kind TEXT NOT NULL CHECK (kind IN ('file', 'dir', 'symlink', 'deleted')),
+              moved_from TEXT,
+              moved_to TEXT,
+              inode INTEGER,
+              size INTEGER,
+              mode INTEGER,
+              bsd_flags INTEGER,
+              mtime_sec INTEGER, mtime_nsec INTEGER,
+              btime_sec INTEGER, btime_nsec INTEGER,
+              ctime_sec INTEGER, ctime_nsec INTEGER,
+              link_target BLOB,
+              stored_path TEXT,
+              issue TEXT CHECK (issue IN ('dataless', 'metadata_not_preserved', 'missing_copy')),
+              superseded_at INTEGER,
+              CHECK (kind <> 'deleted' OR (stored_path IS NULL AND moved_from IS NULL)),
+              CHECK (kind = 'deleted' OR moved_to IS NULL)
+            ) STRICT;
+            -- Everything in one snapshot (an agent run's changes); one entry per path per snapshot.
+            CREATE UNIQUE INDEX \(Index.entriesBySnapshot) ON entries(snapshot_id, path_key);
+            -- A path, or a folder tree, at a snapshot: newest entry with snapshot_id <= S.
+            CREATE INDEX \(Index.entriesByPath) ON entries(folder_id, path_key, snapshot_id);
+            -- At most one current entry per path.
+            CREATE UNIQUE INDEX \(Index.entriesCurrent) ON entries(folder_id, path_key)
+              WHERE superseded_at IS NULL;
+            -- Cleanup: entries whose path changed again before the retention cutoff.
+            CREATE INDEX \(Index.entriesBySuperseded) ON entries(superseded_at)
+              WHERE superseded_at IS NOT NULL;
+            -- Cleanup: is a store copy still referred to (copies are shared after a rename)?
+            CREATE INDEX \(Index.entriesByStoredPath) ON entries(stored_path)
+              WHERE stored_path IS NOT NULL;
+
+            CREATE TABLE alerts (
+              id INTEGER PRIMARY KEY,
+              kind TEXT NOT NULL,
+              created_at INTEGER NOT NULL,
+              detail TEXT,
+              dismissed_at INTEGER
+            ) STRICT;
+
+            -- A snapshot being written to the store; its row is committed only once its copies are
+            -- complete. Used by the startup check to remove leftovers of an interrupted snapshot.
+            CREATE TABLE pending_snapshots (
+              uuid TEXT PRIMARY KEY NOT NULL,
+              folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE RESTRICT,
+              started_at INTEGER NOT NULL
+            ) STRICT;
+
+            -- Store copies no entry refers to any more, recorded in the transaction that removed the
+            -- entries and deleted by the cleanup job afterwards.
+            CREATE TABLE pending_deletions (
+              stored_path TEXT PRIMARY KEY NOT NULL,
+              queued_at INTEGER NOT NULL
+            ) STRICT;
+            """)
+        try db.execute(sql: "INSERT INTO meta (key, value) VALUES ('created_by_version', ?)",
+                       arguments: [UndoKitInfo.version])
+    }
+}

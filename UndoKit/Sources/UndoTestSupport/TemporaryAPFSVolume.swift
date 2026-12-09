@@ -45,16 +45,19 @@ public final class TemporaryAPFSVolume: Sendable {
     }
 
     /// Creates and mounts a new volume in the system temporary directory, owned by this process.
-    public static func create(sizeMegabytes: Int = 200) async throws -> TemporaryAPFSVolume {
+    /// `caseSensitive` formats the volume as case-sensitive APFS instead of the macOS default.
+    public static func create(sizeMegabytes: Int = 200, caseSensitive: Bool = false) async throws
+        -> TemporaryAPFSVolume
+    {
         await processWideCleanup.value
         return try await create(in: FileManager.default.temporaryDirectory, ownerPID: getpid(),
-                                sizeMegabytes: sizeMegabytes)
+                                sizeMegabytes: sizeMegabytes, caseSensitive: caseSensitive)
     }
 
     /// Creates a volume under `parent`, recording `ownerPID` in the folder name. Exposed for the
     /// cleanup tests, which simulate a dead owner; other tests use `create(sizeMegabytes:)`.
-    public static func create(in parent: URL, ownerPID: pid_t, sizeMegabytes: Int = 200) async throws
-        -> TemporaryAPFSVolume
+    public static func create(in parent: URL, ownerPID: pid_t, sizeMegabytes: Int = 200,
+                              caseSensitive: Bool = false) async throws -> TemporaryAPFSVolume
     {
         let folder = URL(fileURLWithPath: canonicalPath(parent.path), isDirectory: true)
             .appendingPathComponent(StaleImageCleanup.folderName(ownerPID: ownerPID), isDirectory: true)
@@ -62,16 +65,19 @@ public final class TemporaryAPFSVolume: Sendable {
             folder: folder,
             imageURL: folder.appendingPathComponent(StaleImageCleanup.imageFileName),
             root: folder.appendingPathComponent(StaleImageCleanup.mountDirectoryName, isDirectory: true))
-        try await Hdiutil.perform { try volume.createBlocking(sizeMegabytes: sizeMegabytes) }
+        try await Hdiutil.perform {
+            try volume.createBlocking(sizeMegabytes: sizeMegabytes, caseSensitive: caseSensitive)
+        }
         return volume
     }
 
-    private func createBlocking(sizeMegabytes: Int) throws {
+    private func createBlocking(sizeMegabytes: Int, caseSensitive: Bool) throws {
         let fm = FileManager.default
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         do {
             // hdiutil appends ".sparseimage" to the name for -type SPARSE.
-            try Hdiutil.runBlocking(["create", "-size", "\(sizeMegabytes)m", "-fs", "APFS",
+            try Hdiutil.runBlocking(["create", "-size", "\(sizeMegabytes)m",
+                                     "-fs", caseSensitive ? "Case-sensitive APFS" : "APFS",
                                      "-volname", StaleImageCleanup.volumeName, "-type", "SPARSE", "-quiet",
                                      imageURL.deletingPathExtension().path])
             try Hdiutil.runBlocking(["attach", imageURL.path, "-nobrowse", "-noautoopen", "-owners", "on",

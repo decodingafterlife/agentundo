@@ -9,3 +9,7 @@
   as one private, size-capped JSON line, safe with concurrent writers.
 - Test seams: engine locations and wall clock are injected; integration tests run on temporary APFS
   disk images that are cleaned up even after a crashed test run.
+- History database: folders, snapshots and entries with paths compared the way APFS compares names,
+  indexed queries for "a path at a time", "a folder at a time" and "an agent run's changes", and
+  retention per license that never removes the latest version or a copy a renamed folder still
+  uses.
