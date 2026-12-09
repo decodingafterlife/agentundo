@@ -275,3 +275,91 @@ extension Entry: FetchableRecord {
         return FileTime(seconds: seconds, nanoseconds: nanoseconds)
     }
 }
+
+/// A snapshot being written to the store: recorded in `pending_snapshots` before any copy is made,
+/// so the startup check knows its `.partial` (or uncommitted final) directory is ours to remove.
+public struct PendingSnapshot: Sendable, Equatable {
+    public var uuid: String
+    public var folderID: FolderID
+    public var folderUUID: String
+}
+
+public enum AlertKind: String, Sendable, Equatable, CaseIterable {
+    /// Files or folders in the store that the history does not know. Never deleted automatically.
+    case unrecognisedStoreData = "unrecognised_store_data"
+    /// Snapshot directories the history refers to but the store no longer has.
+    case missingCopies = "missing_copies"
+    /// The history database was damaged and replaced (from a backup, or empty).
+    case databaseRecovered = "database_recovered"
+}
+
+public struct Alert: Sendable, Equatable {
+    public var id: Int64
+    public var kind: String
+    public var createdAt: Date
+    /// JSON object with the details shown to the user.
+    public var detail: String?
+    public var dismissedAt: Date?
+
+    /// `detail` decoded, or empty if it is not a JSON object.
+    public var details: [String: Any] {
+        guard let data = detail?.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        return object
+    }
+}
+
+extension Alert: FetchableRecord {
+    public init(row: Row) throws {
+        id = row["id"]
+        kind = row["kind"]
+        createdAt = DatabaseTime.date(row["created_at"])
+        detail = row["detail"]
+        dismissedAt = (row["dismissed_at"] as Int64?).map(DatabaseTime.date)
+    }
+}
+
+/// Something in the store the history does not know: kept, and reported with the space it uses.
+public struct UnrecognisedItem: Sendable, Equatable {
+    /// Relative to the store root.
+    public var path: String
+    public var allocatedBytes: Int64
+}
+
+/// What the startup check found and did.
+public struct StoreReport: Sendable, Equatable {
+    /// Interrupted snapshots whose leftovers (`.partial` or uncommitted directories) were removed.
+    public var removedIncompleteSnapshots: [String] = []
+    /// Copies deleted for `pending_deletions` rows left by an interrupted cleanup.
+    public var deletedCopies: Int = 0
+    /// `pending_deletions` rows whose copy an entry still refers to: the copy was kept.
+    public var keptReferencedCopies: [String] = []
+    /// Snapshot directories (store-relative) that entries refer to but that are missing.
+    public var missingDirectories: [String] = []
+    /// Individual copies (stored paths) found missing by the per-file check, which runs right after
+    /// a recovery (otherwise in the daily cleanup batches).
+    public var missingCopies: [String] = []
+    /// Entries newly flagged `missing_copy`, for missing directories and missing copies.
+    public var entriesMarkedMissing: Int = 0
+    public var unrecognised: [UnrecognisedItem] = []
+
+    public var unrecognisedBytes: Int64 { unrecognised.reduce(0) { $0 + $1.allocatedBytes } }
+}
+
+/// How a damaged history database was replaced.
+public struct Recovery: Sendable, Equatable {
+    public enum Source: Sendable, Equatable {
+        /// A daily backup, taken at `takenAt`.
+        case backup(URL, takenAt: Date)
+        /// No usable backup: a new database with the watched folders from the folder list.
+        case empty
+    }
+
+    /// Why the database was considered damaged.
+    public var reason: String
+    /// The damaged database and its WAL files, renamed aside and kept.
+    public var keptDamagedFiles: [URL]
+    public var source: Source
+    /// Watched folders restored from the folder list (added after the backup, or all of them).
+    public var foldersFromList: Int
+}

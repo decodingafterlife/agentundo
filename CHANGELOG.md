@@ -13,3 +13,7 @@
   indexed queries for "a path at a time", "a folder at a time" and "an agent run's changes", and
   retention per license that never removes the latest version or a copy a renamed folder still
   uses.
+- History crash safety: snapshots are recorded only after their copies are complete, and the
+  startup check removes only what the history lists as in progress; unknown data in the store is
+  kept and reported with its size. A history written by a newer version is left untouched; a damaged
+  one is set aside and replaced from a daily backup.

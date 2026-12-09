@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import GRDB
 
@@ -15,6 +16,7 @@ public actor Journal {
         case duplicatePath(String)
         case invalidEntry(String)
         case invalidStoredPath(String)
+        case backupFailed(String)
 
         public var description: String {
             switch self {
@@ -24,45 +26,188 @@ public actor Journal {
             case .duplicatePath(let path): "path appears twice in one snapshot: \(path)"
             case .invalidEntry(let reason): "invalid entry: \(reason)"
             case .invalidStoredPath(let path): "stored path must be relative to the store: \(path)"
+            case .backupFailed(let reason): "database backup failed: \(reason)"
+            }
+        }
+    }
+
+    /// Why a history database was not opened. Nothing was written in any of these cases.
+    public enum OpenProblem: Error, Equatable, CustomStringConvertible {
+        /// A newer AgentUndo migrated the database; `version` is the last one that opened it.
+        case newerVersion(String?)
+        /// The file is an SQLite database, but not one of ours.
+        case notOurDatabase(applicationID: Int32)
+        /// SQLite reports the file as corrupt or not a database, or `quick_check` failed.
+        case damaged(String)
+
+        public var description: String {
+            switch self {
+            case .newerVersion(let version):
+                "History was written by a newer AgentUndo (\(version ?? "unknown version")). Update AgentUndo; nothing was changed."
+            case .notOurDatabase(let id):
+                "the history file belongs to another application (application_id \(id)); nothing was changed"
+            case .damaged(let reason): "the history database is damaged: \(reason)"
             }
         }
     }
 
     let pool: DatabasePool
     private let clock: any WallClock
+    private let foldersList: URL?
 
     private static let openQueue = DispatchQueue(label: "UndoKit.Journal.open")
 
-    private init(pool: DatabasePool, clock: any WallClock) {
+    private init(pool: DatabasePool, clock: any WallClock, foldersList: URL?) {
         self.pool = pool
         self.clock = clock
+        self.foldersList = foldersList
     }
 
     /// Opens (creating if needed) and migrates the database at `url`.
-    public static func open(at url: URL, clock: any WallClock) async throws -> Journal {
-        let pool = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<DatabasePool, Error>) in
-            openQueue.async { continuation.resume(with: Result { try openBlocking(at: url) }) }
-        }
-        return Journal(pool: pool, clock: clock)
+    ///
+    /// Before anything is written, a read-only connection checks that the file is ours
+    /// (`application_id`), that no newer build migrated it, and `quick_check`. A newer or foreign
+    /// database throws `OpenProblem` without a single write. Corruption, found by the check or by
+    /// SQLite at any point while opening, throws `OpenProblem.damaged`; any other error (permissions,
+    /// a full disk) is thrown as is and never taken for damage. Before a migration runs on a database
+    /// that already has data, it is backed up as `history.pre-<migration>.sqlite` next to it.
+    ///
+    /// `foldersList` is rewritten whenever a folder is added: the watched folders survive a damaged
+    /// database even without a backup.
+    public static func open(at url: URL, clock: any WallClock, foldersList: URL? = nil) async throws -> Journal {
+        try await open(at: url, clock: clock, foldersList: foldersList, migrator: HistorySchema.migrator)
     }
 
-    private static func openBlocking(at url: URL) throws -> DatabasePool {
-        var configuration = Configuration()
-        configuration.label = "UndoKit.history"
-        configuration.foreignKeysEnabled = true
-        configuration.prepareDatabase { db in
-            // Apple's SQLite implements fullfsync with F_BARRIERFSYNC (not F_FULLFSYNC): every commit
-            // is ordered after the writes before it (our clones), and a power loss cannot tear the
-            // WAL. Without it a commit issues a plain fsync, which neither orders writes nor flushes
-            // the drive cache on Apple storage. Measured cost: about 0.4 ms per commit.
-            try db.execute(sql: "PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON")
+    static func open(at url: URL, clock: any WallClock, foldersList: URL? = nil,
+                     migrator: DatabaseMigrator) async throws -> Journal {
+        let pool = try await onOpenQueue { try openBlocking(at: url, migrator: migrator) }
+        return Journal(pool: pool, clock: clock, foldersList: foldersList)
+    }
+
+    static func onOpenQueue<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            openQueue.async { continuation.resume(with: Result { try body() }) }
         }
-        let pool = try DatabasePool(path: url.path, configuration: configuration)
-        // GRDB sets synchronous = NORMAL (no flush at commit) when it enables WAL, after
-        // prepareDatabase: put FULL back on the writer, the only connection that commits.
-        try pool.writeWithoutTransaction { try $0.execute(sql: "PRAGMA synchronous = FULL") }
-        try HistorySchema.migrator.migrate(pool)
-        return pool
+    }
+
+    private static func openBlocking(at url: URL, migrator: DatabaseMigrator) throws -> DatabasePool {
+        do {
+            try preflightBlocking(at: url, migrator: migrator, check: "quick_check")
+            var configuration = Configuration()
+            configuration.label = "UndoKit.history"
+            configuration.foreignKeysEnabled = true
+            configuration.prepareDatabase { db in
+                // Apple's SQLite implements fullfsync with F_BARRIERFSYNC (not F_FULLFSYNC): every
+                // commit is ordered after the writes before it (our clones), and a power loss cannot
+                // tear the WAL. Without it a commit issues a plain fsync, which neither orders writes
+                // nor flushes the drive cache on Apple storage. Measured cost: about 0.4 ms per commit.
+                try db.execute(sql: "PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON")
+            }
+            let pool = try DatabasePool(path: url.path, configuration: configuration)
+            // GRDB sets synchronous = NORMAL (no flush at commit) when it enables WAL, after
+            // prepareDatabase: put FULL back on the writer, the only connection that commits.
+            try pool.writeWithoutTransaction { try $0.execute(sql: "PRAGMA synchronous = FULL") }
+            try backUpBeforeMigrating(pool, at: url, migrator: migrator)
+            try migrator.migrate(pool)
+            try pool.write { db in
+                try db.execute(sql: """
+                    INSERT INTO meta (key, value) VALUES ('last_opened_by_version', ?)
+                    ON CONFLICT (key) DO UPDATE SET value = excluded.value
+                    """, arguments: [UndoKitInfo.version])
+            }
+            return pool
+        } catch let error as DatabaseError where isCorruption(error) {
+            throw OpenProblem.damaged(error.description)
+        }
+    }
+
+    /// Read-only checks of an existing database file; see `open`. `check` is `quick_check` or
+    /// `integrity_check`. A missing or empty file passes (it becomes a new database).
+    static func preflightBlocking(at url: URL, migrator: DatabaseMigrator, check: String) throws {
+        var info = stat()
+        if lstat(url.path, &info) != 0 {
+            if errno == ENOENT { return }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        if info.st_size == 0 { return }
+        var configuration = Configuration()
+        configuration.readonly = true
+        configuration.label = "UndoKit.history.check"
+        do {
+            let queue = try DatabaseQueue(path: url.path, configuration: configuration)
+            defer { try? queue.close() }
+            try queue.read { db in
+                let applicationID = try Int32.fetchOne(db, sql: "PRAGMA application_id") ?? 0
+                if applicationID != HistorySchema.applicationID {
+                    let objects = try Int.fetchOne(db, sql: "SELECT count(*) FROM sqlite_master") ?? 0
+                    if applicationID == 0 && objects == 0 { return }
+                    throw OpenProblem.notOurDatabase(applicationID: applicationID)
+                }
+                if try migrator.hasBeenSuperseded(db) {
+                    let version = try? String.fetchOne(db, sql: """
+                        SELECT value FROM meta WHERE key = 'last_opened_by_version'
+                        """)
+                    throw OpenProblem.newerVersion(version)
+                }
+                let result = try String.fetchAll(db, sql: "PRAGMA \(check)")
+                guard result == ["ok"] else {
+                    throw OpenProblem.damaged("\(check): " + result.prefix(5).joined(separator: "; "))
+                }
+            }
+        } catch let error as DatabaseError where isCorruption(error) {
+            throw OpenProblem.damaged(error.description)
+        }
+    }
+
+    /// Whether an error from SQLite means the database file is damaged: `SQLITE_CORRUPT` or
+    /// `SQLITE_NOTADB`. Other errors (I/O, permissions, a full disk) are not damage.
+    public static func isCorruption(_ error: any Error) -> Bool {
+        guard let error = error as? DatabaseError else { return false }
+        return error.resultCode == .SQLITE_CORRUPT || error.resultCode == .SQLITE_NOTADB
+    }
+
+    private static func backUpBeforeMigrating(_ pool: DatabasePool, at url: URL, migrator: DatabaseMigrator) throws {
+        let (applied, pending) = try pool.read { db -> (Set<String>, [String]) in
+            let applied = try migrator.appliedIdentifiers(db)
+            return (applied, migrator.migrations.filter { !applied.contains($0) })
+        }
+        guard !applied.isEmpty, let next = pending.first else { return }
+        let backup = url.deletingLastPathComponent().appendingPathComponent("history.pre-\(next).sqlite")
+        try copyDatabaseBlocking(from: pool, to: backup)
+    }
+
+    /// Copies a live database into a single self-contained file (rollback journal, no WAL files),
+    /// written under a temporary name and renamed into place once complete.
+    static func copyDatabaseBlocking(from pool: DatabasePool, to destination: URL) throws {
+        let temporary = destination.appendingPathExtension("partial")
+        try? FileManager.default.removeItem(at: temporary)
+        do {
+            let copy = try DatabaseQueue(path: temporary.path)
+            try pool.backup(to: copy)
+            let mode = try copy.writeWithoutTransaction { try String.fetchOne($0, sql: "PRAGMA journal_mode = DELETE") }
+            guard mode == "delete" else { throw Problem.backupFailed("the copy stayed in \(mode ?? "unknown") journal mode") }
+            try copy.close()
+            // The copy took WAL mode from the source; switching it back to a rollback journal
+            // checkpointed and removed its WAL, but can leave an unused shared-memory file.
+            for suffix in ["-wal", "-shm"] { unlink(temporary.path + suffix) }
+            guard rename(temporary.path, destination.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: temporary)
+            throw error
+        }
+    }
+
+    /// Moves everything in the WAL into the database file, then closes it. The journal cannot be
+    /// used afterwards. (GRDB closes the writer before the readers, so without the explicit
+    /// checkpoint the last committed pages would stay in the WAL file.)
+    public func close() async throws {
+        let pool = pool
+        try await Self.onOpenQueue {
+            try pool.writeWithoutTransaction { _ = try $0.checkpoint(.truncate) }
+            try pool.close()
+        }
     }
 
     // MARK: - Folders
@@ -78,13 +223,78 @@ public actor Journal {
         }
         let uuid = UUID().uuidString
         let addedAt = DatabaseTime.nanoseconds(clock.now())
+        let foldersList = foldersList
         return try await pool.write { db in
             try db.execute(sql: """
                 INSERT INTO folders (uuid, path, root_key, device_uuid, case_sensitive, added_at)
                 VALUES (?, ?, ?, ?, ?, ?)
                 """, arguments: [uuid, path, rootKey, deviceUUID, caseSensitive, addedAt])
-            return try Folder.fetchOne(db, sql: "SELECT * FROM folders WHERE id = ?",
-                                       arguments: [db.lastInsertedRowID])!
+            let folder = try Folder.fetchOne(db, sql: "SELECT * FROM folders WHERE id = ?",
+                                             arguments: [db.lastInsertedRowID])!
+            // Written inside the transaction: if the list cannot be written, the folder is not added.
+            if let foldersList { try FolderList.write(try Self.folderListEntries(db), to: foldersList) }
+            return folder
+        }
+    }
+
+    static func folderListEntries(_ db: Database) throws -> [FolderList.Entry] {
+        try Row.fetchAll(db, sql: "SELECT * FROM folders ORDER BY id").map { row in
+            FolderList.Entry(uuid: row["uuid"], path: row["path"], rootKey: row["root_key"],
+                             deviceUUID: row["device_uuid"], caseSensitive: row["case_sensitive"],
+                             addedAt: row["added_at"])
+        }
+    }
+
+    /// Adds folders from the folder list that the database does not have (same uuid), after a
+    /// damaged database was replaced. Returns how many were added.
+    func adoptFolders(from entries: [FolderList.Entry]) async throws -> Int {
+        try await pool.write { db in
+            var added = 0
+            for entry in entries {
+                try db.execute(sql: """
+                    INSERT OR IGNORE INTO folders (uuid, path, root_key, device_uuid, case_sensitive, added_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """, arguments: [entry.uuid, entry.path, entry.rootKey, entry.deviceUUID,
+                                     entry.caseSensitive, entry.addedAt])
+                added += db.changesCount
+            }
+            return added
+        }
+    }
+
+    // MARK: - Writing a snapshot
+    //
+    // A snapshot's row is committed only after its copies are complete and in their final place, and
+    // the startup check deletes only what the database lists as in progress:
+    //   1. `beginSnapshot`: commit a `pending_snapshots` row.
+    //   2. Clone into `<store>/<folder uuid>/<snapshot uuid>.partial/` (`StoreFiles.makePartialDirectory`).
+    //   3. Barrier, rename to `<snapshot uuid>`, barrier (`StoreFiles.publish`).
+    //   4. `record`: insert the snapshot and its entries and delete the pending row, in one transaction.
+    // A crash after 1-3 leaves a pending row: the startup check removes that snapshot's directories
+    // and the row. After 4 nothing is pending.
+
+    /// Step 1 of writing a snapshot of `folder` with copies: records it as in progress.
+    public func beginSnapshot(folder: FolderID) async throws -> PendingSnapshot {
+        let uuid = UUID().uuidString
+        let startedAt = DatabaseTime.nanoseconds(clock.now())
+        return try await pool.write { db in
+            guard let folderUUID = try String.fetchOne(db, sql: "SELECT uuid FROM folders WHERE id = ?",
+                                                       arguments: [folder]) else {
+                throw Problem.unknownFolder(folder)
+            }
+            try db.execute(sql: "INSERT INTO pending_snapshots (uuid, folder_id, started_at) VALUES (?, ?, ?)",
+                           arguments: [uuid, folder, startedAt])
+            return PendingSnapshot(uuid: uuid, folderID: folder, folderUUID: folderUUID)
+        }
+    }
+
+    /// Snapshots begun but not recorded.
+    public func pendingSnapshots() async throws -> [PendingSnapshot] {
+        try await pool.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT p.uuid, p.folder_id, f.uuid AS folder_uuid FROM pending_snapshots p
+                JOIN folders f ON f.id = p.folder_id ORDER BY p.started_at
+                """).map { PendingSnapshot(uuid: $0["uuid"], folderID: $0["folder_id"], folderUUID: $0["folder_uuid"]) }
         }
     }
 
@@ -97,6 +307,8 @@ public actor Journal {
     /// Records a snapshot and its entries in one transaction. Each entry supersedes the path's
     /// previous entry (its `superseded_at` becomes this snapshot's time). Snapshot times never go
     /// backwards, even if the wall clock does, so snapshot ids and times have the same order.
+    /// For a snapshot begun with `beginSnapshot` (same uuid), this is step 4: its pending row is
+    /// deleted in the same transaction.
     @discardableResult
     public func record(_ draft: SnapshotDraft) async throws -> Snapshot {
         try Self.validate(draft)
@@ -125,6 +337,7 @@ public actor Journal {
                 """, arguments: [draft.uuid, draft.folderID, createdAt, draft.trigger.rawValue,
                                  draft.label, draft.sessionID, draft.agent])
             let snapshotID = db.lastInsertedRowID
+            try db.execute(sql: "DELETE FROM pending_snapshots WHERE uuid = ?", arguments: [draft.uuid])
 
             let supersede = try db.cachedStatement(sql: """
                 UPDATE entries SET superseded_at = ?
@@ -303,6 +516,68 @@ public actor Journal {
         try await pool.write { db in
             let statement = try db.cachedStatement(sql: "DELETE FROM pending_deletions WHERE stored_path = ?")
             for path in storedPaths { try statement.execute(arguments: [path]) }
+        }
+    }
+
+    // MARK: - Alerts
+
+    /// Alerts the user has not dismissed, oldest first.
+    public func activeAlerts() async throws -> [Alert] {
+        try await pool.read {
+            try Alert.fetchAll($0, sql: "SELECT * FROM alerts WHERE dismissed_at IS NULL ORDER BY id")
+        }
+    }
+
+    public func dismissAlert(_ id: Int64) async throws {
+        let now = DatabaseTime.nanoseconds(clock.now())
+        try await pool.write { try $0.execute(sql: "UPDATE alerts SET dismissed_at = ? WHERE id = ?", arguments: [now, id]) }
+    }
+
+    /// Raises an alert of `kind`, or updates the details of the one already showing, so a problem
+    /// found at every start is one alert, not one per start.
+    func raiseAlert(_ kind: AlertKind, details: [String: any Sendable]) async throws {
+        let detail = String(decoding: try JSONSerialization.data(withJSONObject: details, options: [.sortedKeys]),
+                            as: UTF8.self)
+        let now = DatabaseTime.nanoseconds(clock.now())
+        try await pool.write { db in
+            try db.execute(sql: "UPDATE alerts SET detail = ? WHERE kind = ? AND dismissed_at IS NULL",
+                           arguments: [detail, kind.rawValue])
+            if db.changesCount == 0 {
+                try db.execute(sql: "INSERT INTO alerts (kind, created_at, detail) VALUES (?, ?, ?)",
+                               arguments: [kind.rawValue, now, detail])
+            }
+        }
+    }
+
+    // MARK: - Integrity and backups
+
+    /// `PRAGMA integrity_check`: `["ok"]` when the database is sound. The full check reads every page;
+    /// run it when idle (weekly). Opening runs the faster `quick_check`.
+    public func integrityCheck() async throws -> [String] {
+        try await pool.read { try String.fetchAll($0, sql: "PRAGMA integrity_check") }
+    }
+
+    /// Writes a backup to `directory` as `history-<UTC time>.sqlite` (one self-contained file),
+    /// checks it with `integrity_check`, and keeps only the newest `keep` backups. A backup that fails
+    /// its check is deleted and the error thrown; older backups are then left alone.
+    @discardableResult
+    public func makeBackup(in directory: URL, keep: Int = 3) async throws -> URL {
+        precondition(keep >= 1)
+        let pool = pool
+        let destination = directory.appendingPathComponent(HistoryBackups.fileName(for: clock.now()))
+        return try await Self.onOpenQueue {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try Self.copyDatabaseBlocking(from: pool, to: destination)
+            do {
+                try Self.preflightBlocking(at: destination, migrator: HistorySchema.migrator, check: "integrity_check")
+            } catch {
+                try? FileManager.default.removeItem(at: destination)
+                throw error
+            }
+            for old in try HistoryBackups.list(in: directory).dropFirst(keep) {
+                try FileManager.default.removeItem(at: old.url)
+            }
+            return destination
         }
     }
 

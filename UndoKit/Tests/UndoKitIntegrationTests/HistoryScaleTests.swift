@@ -46,10 +46,13 @@ struct HistoryScaleTests {
         var exists = Array(repeating: true, count: paths.count)
         var snapshots: [Snapshot] = []
 
-        snapshots.append(try await journal.record(SnapshotDraft(folderID: folder.id, trigger: .baseline,
-            entries: paths.map { EntryDraft(relativePath: $0, kind: .file, storedPath: "base/\($0)") })))
+        // Stored paths follow the store layout: <folder uuid>/<snapshot uuid>/<path>.
+        let baseline = UUID().uuidString
+        snapshots.append(try await journal.record(SnapshotDraft(uuid: baseline, folderID: folder.id, trigger: .baseline,
+            entries: paths.map { EntryDraft(relativePath: $0, kind: .file, storedPath: "\(folder.uuid)/\(baseline)/\($0)") })))
         for index in 1..<snapshotCount {
             clock.advance(by: 3600)
+            let uuid = UUID().uuidString
             var chosen = Set<Int>()
             while chosen.count < changesPerSnapshot { chosen.insert(Int.random(in: 0..<paths.count, using: &random)) }
             let entries = chosen.sorted().map { i -> EntryDraft in
@@ -58,10 +61,10 @@ struct HistoryScaleTests {
                     return EntryDraft(relativePath: paths[i], kind: .deleted)
                 }
                 exists[i] = true
-                return EntryDraft(relativePath: paths[i], kind: .file, storedPath: "s\(index)/\(paths[i])")
+                return EntryDraft(relativePath: paths[i], kind: .file, storedPath: "\(folder.uuid)/\(uuid)/\(paths[i])")
             }
             snapshots.append(try await journal.record(SnapshotDraft(
-                folderID: folder.id, trigger: .change, sessionID: "run-\(index % 50)", entries: entries)))
+                uuid: uuid, folderID: folder.id, trigger: .change, sessionID: "run-\(index % 50)", entries: entries)))
         }
         return (journal, clock, folder, snapshots)
     }
@@ -89,7 +92,7 @@ struct HistoryScaleTests {
              [HistorySchema.Index.entriesByPath]),
             (.session("run-7"), [HistorySchema.Index.snapshotsBySession, HistorySchema.Index.entriesBySnapshot]),
             (.pruneEntries(cutoff: cutoff), [HistorySchema.Index.entriesBySuperseded]),
-            (.storedPathReferenced("s1/big/f0001.txt"), [HistorySchema.Index.entriesByStoredPath]),
+            (.storedPathReferenced("\(folder.uuid)/\(snapshots[1].uuid)/big/f0001.txt"), [HistorySchema.Index.entriesByStoredPath]),
         ]
         for (query, indexes) in plans {
             let plan = try await journal.queryPlan(query)
@@ -143,6 +146,20 @@ struct HistoryScaleTests {
         for (path, snapshot) in samples { before.append(try await journal.entry(path, folder: folder.id, at: snapshot)?.id) }
         let latestBefore = try await journal.tree(folder: folder.id, at: snapshots.last!.id).map(\.id)
 
+        // The startup check on a store holding every snapshot's directory (the per-file check runs
+        // only after a recovery and in cleanup batches, not at every start).
+        let store = directory.appendingPathComponent("store", isDirectory: true)
+        for snapshot in snapshots {
+            try FileManager.default.createDirectory(
+                at: store.appendingPathComponent(folder.uuid).appendingPathComponent(snapshot.uuid),
+                withIntermediateDirectories: true)
+        }
+        var storeReport: StoreReport?
+        let startupCheck = milliseconds(try await continuous.measure {
+            storeReport = try await journal.checkStore(StoreLayout(root: store))
+        })
+        #expect(storeReport == StoreReport())
+
         var result: PruneResult?
         let prune = milliseconds(try await continuous.measure { result = try await journal.prune(tier: .pro) })
         var after: [EntryID?] = []
@@ -155,7 +172,8 @@ struct HistoryScaleTests {
             history at scale: \(entryCount) entries seeded in \(Int(seeding)) ms; p95 path lookup \(percentile(lookups, 0.95)) ms, \
             p95 time-to-snapshot \(percentile(lookupsAtTime, 0.95)) ms, 1,000-file folder \(trees.max()!) ms, \
             session \(sessions.max()!) ms (\(sessionSizes.max()!) entries), prune \(prune) ms \
-            (\(result?.removedEntries ?? 0) entries, \(result?.deletableStoredPaths.count ?? 0) copies)
+            (\(result?.removedEntries ?? 0) entries, \(result?.deletableStoredPaths.count ?? 0) copies), \
+            startup check \(startupCheck) ms (\(snapshots.count) snapshot directories)
             """
         FileHandle.standardError.write(Data((report + "\n").utf8))
         // The query plans above are the real guarantee and stay strict everywhere. The time limits
@@ -167,5 +185,6 @@ struct HistoryScaleTests {
         #expect(trees.max()! < 50 * slack, "\(report)")
         #expect(sessions.max()! < 50 * slack, "\(report)")
         #expect(prune < 2000 * slack, "\(report)")
+        #expect(startupCheck < 1000 * slack, "\(report)")
     }
 }
