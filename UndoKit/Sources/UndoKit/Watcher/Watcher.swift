@@ -190,21 +190,25 @@ public actor Watcher {
         // A new folder's baseline was just taken from `folder.lastEventID`: events since then are
         // changes made during the baseline (live changes, not history), and replaying them is
         // enough when the volume keeps history.
+        //
+        // The volume UUID is saved, in the history and in `watches`, before the stream starts: once
+        // it runs, a batch can be recorded during any later `await` of this actor, and it saves the
+        // event state with the UUID it finds in `watches`.
         if isNew, uuid != nil, let saved = folder.lastEventID, uuid == folder.deviceUUID || folder.deviceUUID == nil {
-            try await subscribeStream(id, since: saved, replaying: false)
             if uuid != folder.deviceUUID {
                 try await journal.setEventState(folder: id, lastEventID: saved, deviceUUID: uuid)
                 watches[id]?.folder.deviceUUID = uuid
             }
+            try await subscribeStream(id, since: saved, replaying: false)
             return
         }
         if let resumeFrom {
             watches[id]?.status.resumes += 1
             try await subscribeStream(id, since: resumeFrom, replaying: true)
         } else {
+            watches[id]?.folder.deviceUUID = uuid  // saved with the rescan's snapshot
             try await subscribeStream(id, since: current, replaying: false)
             watches[id]?.batch.requestFullRescan(rescanReason ?? "watching started", at: .now)
-            watches[id]?.folder.deviceUUID = uuid
             scheduleFlush(id)
         }
     }

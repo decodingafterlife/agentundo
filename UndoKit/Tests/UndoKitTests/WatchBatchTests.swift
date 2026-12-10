@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import UndoKit
+import UndoTestSupport
 
 private let root = "/Volumes/Work/project"
 private let timing = WatchTiming(quiet: .milliseconds(1500), maximumDelay: .seconds(10), renameHold: .seconds(1))
@@ -137,14 +138,24 @@ struct WatchBatchTests {
     }
 
     @Test("over 5,000 paths collapse to their top-level items; too many of those mean a full rescan")
-    func bursts() throws {
-        var batch = try batch()
-        batch.add((0..<6_000).map { event("src/gen/f\($0).txt") } + [event("docs/a.md")], at: at(0))
-        #expect(batch.take().paths == ["docs", "src"])
-        batch.add((0..<6_000).map { event("f\($0).txt") }, at: at(0))
-        #expect(batch.take().fullRescan != nil)
-        batch.add((0..<50_001).map { _ in event("same.txt") }, at: at(0))
-        #expect(batch.take().fullRescan != nil)
+    func bursts() async throws {
+        // About two seconds of CPU on a CI runner: off the cooperative pool and through the gate, so
+        // timed tests in this process (XPC deadlines) are not measured beside it.
+        let empty = try batch()
+        let (collapsed, tooMany, flood) = try await ExclusiveTestWork.run {
+            try await offPool {
+                var batch = empty
+                batch.add((0..<6_000).map { event("src/gen/f\($0).txt") } + [event("docs/a.md")], at: at(0))
+                let collapsed = batch.take()
+                batch.add((0..<6_000).map { event("f\($0).txt") }, at: at(0))
+                let tooMany = batch.take()
+                batch.add((0..<50_001).map { _ in event("same.txt") }, at: at(0))
+                return (collapsed, tooMany, batch.take())
+            }
+        }
+        #expect(collapsed.paths == ["docs", "src"])
+        #expect(tooMany.fullRescan != nil)
+        #expect(flood.fullRescan != nil)
     }
 
     @Test("replayed events are marked until FSEvents says the history is done")
@@ -167,5 +178,14 @@ struct WatchBatchTests {
         batch.restore(failed, at: at(2))
         let flush = batch.take()
         #expect(flush.paths == ["a.txt", "b.txt"] && flush.eventID == 6)
+    }
+}
+
+private let burstQueue = DispatchQueue(label: "WatchBatchTests.bursts")
+
+/// Runs CPU-heavy test work on its own queue, never on Swift concurrency's cooperative pool.
+private func offPool<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+    try await withCheckedThrowingContinuation { continuation in
+        burstQueue.async { continuation.resume(with: Result { try work() }) }
     }
 }

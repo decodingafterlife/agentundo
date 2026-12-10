@@ -189,6 +189,24 @@ struct ScriptedWatcherTests {
         }
     }
 
+    @Test("the volume UUID saved when a folder is watched is not overwritten by the first batch")
+    func volumeUUIDKept() async throws {
+        try await StoreFixture.with(files: ["a.txt": "a"]) { fixture in
+            let source = ScriptedEventSource()
+            // No quiet time: the first batch (the stream's HistoryDone) is recorded as soon as the
+            // actor is free, including while watching is still saving the folder's event state.
+            let eager = WatchTiming(quiet: .zero, maximumDelay: .zero, renameHold: .zero, retryDelays: [.milliseconds(100)])
+            for index in 0..<20 {
+                let path = try fixture.volume.makeScratchDirectory(named: "eager\(index)").path
+                let watcher = Watcher(store: fixture.store, source: source, timing: eager)
+                let (folder, _) = try await watcher.watch(path)
+                try await watcher.flush(folder: folder.id)
+                await watcher.stop()
+                #expect(try await fixture.journal.folder(folder.id)?.deviceUUID == source.deviceUUID, "attempt \(index)")
+            }
+        }
+    }
+
     enum Untrusted: String, CaseIterable, Sendable {
         case savedIDNewerThanCurrent, volumeUUIDChanged, noVolumeUUID
     }
@@ -339,13 +357,14 @@ struct FSEventsWatcherTests {
         try await StoreFixture.with(files: ["a.txt": "v1", "b.txt": "b"]) { fixture in
             let watcher = Watcher(store: fixture.store, timing: fastTiming)
             let (folder, _) = try await watcher.watch(fixture.watched)
-            // The baseline's clones produce events on the watched files; let them be absorbed first.
+            // A disk image has no volume UUID, so the new folder is rescanned once after its baseline
+            // (changes made during the baseline cannot be replayed). `flush` waits for it.
+            try await watcher.flush(folder: folder.id)
+            // The baseline's clones produce events on the watched files; let them be absorbed too.
             try await waitForQuiet(fixture.journal, watcher, folder.id)
             let before = try await fixture.journal.allSnapshots().count
             let statusBefore = try #require(await watcher.status(of: folder.id))
             let capturesBefore = statusBefore.captures
-            // A disk image has no volume UUID, so the new folder is rescanned once after its baseline
-            // (changes made during the baseline cannot be replayed); that happened before this point.
             #expect(statusBefore.fullRescans == 1)
 
             try append(fixture.path("a.txt"), " v2")
@@ -355,6 +374,7 @@ struct FSEventsWatcherTests {
             // Over the next 5 s the clone of a.txt produces its own event; the capture it causes finds
             // nothing changed and records nothing.
             try await Task.sleep(for: .seconds(5))
+            try await watcher.flush(folder: folder.id)  // anything still pending is recorded now
             let snapshots = try await fixture.journal.allSnapshots()
             #expect(snapshots.count == before + 1, "\(snapshots.dropFirst(before).map(\.trigger))")
             #expect(try await fixture.journal.history(of: "a.txt").count == 2)

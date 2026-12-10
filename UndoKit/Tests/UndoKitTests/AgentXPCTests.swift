@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import UndoIPC
+import UndoTestSupport
 @testable import UndoKit
 
 /// Exports any `AgentXPCProtocol` object on an in-process anonymous listener.
@@ -56,22 +57,29 @@ struct AgentXPCTests {
         let server = TestListener(exporting: SilentService())
         let client = AgentClient(endpoint: server.listener.endpoint)
         let clock = ContinuousClock()
-        let start = clock.now
-        await #expect(throws: AgentCallError.timedOut) {
-            _ = try await client.ping(timeout: .milliseconds(200))
+        // Timed: measured while no heavy test section runs beside it.
+        let elapsed = await ExclusiveTestWork.run {
+            let start = clock.now
+            await #expect(throws: AgentCallError.timedOut) {
+                _ = try await client.ping(timeout: .milliseconds(200))
+            }
+            return clock.now - start
         }
-        #expect(clock.now - start < .milliseconds(400))
+        #expect(elapsed < .milliseconds(400))
     }
 
     @Test("an unregistered Mach service fails fast")
     func missingServiceFailsFast() async {
         let client = AgentClient(machServiceName: "io.github.decodingafterlife.agentundo.tests.missing")
         let clock = ContinuousClock()
-        let start = clock.now
-        await #expect(throws: AgentCallError.self) {
-            _ = try await client.ping(timeout: .milliseconds(200))
+        let elapsed = await ExclusiveTestWork.run {
+            let start = clock.now
+            await #expect(throws: AgentCallError.self) {
+                _ = try await client.ping(timeout: .milliseconds(200))
+            }
+            return clock.now - start
         }
-        #expect(clock.now - start < .milliseconds(400))
+        #expect(elapsed < .milliseconds(400))
     }
 }
 
