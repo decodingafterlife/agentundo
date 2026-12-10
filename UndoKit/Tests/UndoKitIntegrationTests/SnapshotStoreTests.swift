@@ -96,7 +96,7 @@ struct SnapshotStoreTests {
     @Test("a 100 MB file's copy uses almost no space, and editing the original leaves the copy as it was",
           .temporaryAPFSVolume(sizeMegabytes: 400))
     func largeFileIsCloned() async throws {
-        try await StoreFixture.with { fixture in
+        try await StoreFixture.with { fixture in try await ExclusiveTestWork.run {
             let big = fixture.path("big.bin")
             let originalHash = try await offPool {
                 try Data(repeating: 0x5A, count: 100 * 1024 * 1024).write(to: URL(fileURLWithPath: big))
@@ -122,7 +122,7 @@ struct SnapshotStoreTests {
             }
             #expect(copyHash == originalHash)
             #expect(editedHash != originalHash)
-        }
+        } }
     }
 
     @Test("names keep their exact bytes: composed and decomposed accents, emoji, spaces")
@@ -511,7 +511,7 @@ struct SnapshotStoreTests {
 
     @Test("a 10,000-file baseline stays fast")
     func baselineSpeed() async throws {
-        try await StoreFixture.with { fixture in
+        try await StoreFixture.with { fixture in try await ExclusiveTestWork.run {
             let root = fixture.watched
             try await offPool {
                 for directory in 0..<100 {
@@ -528,7 +528,7 @@ struct SnapshotStoreTests {
             #expect(result.copied == 10_000)
             print("10,000-file baseline: \(elapsed)")
             #expect(elapsed < .seconds(3 * timingSlack), "baseline took \(elapsed)")
-        }
+        } }
     }
 }
 

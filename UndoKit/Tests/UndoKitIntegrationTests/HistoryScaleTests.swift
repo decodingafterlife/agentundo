@@ -75,6 +75,11 @@ struct HistoryScaleTests {
             .appendingPathComponent("agentundo-history-scale-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
+        // Seeding floods the disk and the rest measures time: neither may overlap other heavy tests.
+        try await ExclusiveTestWork.run { try await measureQueries(in: directory) }
+    }
+
+    private func measureQueries(in directory: URL) async throws {
         let continuous = ContinuousClock()
         var seeded: (Journal, TestWallClock, Folder, [Snapshot])?
         let seeding = milliseconds(try await continuous.measure { seeded = try await Self.seed(in: directory) })
