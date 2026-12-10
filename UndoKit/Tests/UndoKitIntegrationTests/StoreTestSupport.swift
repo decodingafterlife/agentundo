@@ -106,6 +106,17 @@ struct StoreFixture {
     }
 }
 
+private let slowFileWork = DispatchQueue(label: "StoreTests.slowFileWork", attributes: .concurrent)
+
+/// Runs slow file work (writing thousands of files, writing or hashing 100 MB) on its own queue, never
+/// on Swift concurrency's cooperative pool: the pool has one thread per core (3 on CI runners), and
+/// a test blocking it delays unrelated tests, such as the XPC deadline tests.
+func offPool<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+    try await withCheckedThrowingContinuation { continuation in
+        slowFileWork.async { continuation.resume(with: Result { try work() }) }
+    }
+}
+
 struct MissingCopy: Error, CustomStringConvertible {
     var path: String
     var description: String { "no copy recorded for \(path)" }

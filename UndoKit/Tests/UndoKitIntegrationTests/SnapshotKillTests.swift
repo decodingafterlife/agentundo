@@ -61,10 +61,12 @@ struct SnapshotKillTests {
         let volume = try TemporaryAPFSVolume.requireCurrent()
         let locations = try volume.makeEngineLocations()
         let watched = try volume.makeScratchDirectory(named: "watched")
-        for index in 0..<200 {
-            let directory = watched.appendingPathComponent("d\(index % 10)")
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try Data("file \(index)".utf8).write(to: directory.appendingPathComponent("f\(index).txt"))
+        try await offPool {
+            for index in 0..<200 {
+                let directory = watched.appendingPathComponent("d\(index % 10)")
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                try Data("file \(index)".utf8).write(to: directory.appendingPathComponent("f\(index).txt"))
+            }
         }
 
         try await runAndKill([locations.root.path, watched.path, point])

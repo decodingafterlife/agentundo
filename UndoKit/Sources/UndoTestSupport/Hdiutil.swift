@@ -158,11 +158,12 @@ enum Hdiutil {
     struct DetachTools {
         /// Runs a tool given by absolute path.
         var run: ([String]) throws -> ToolResult
-        var pause: () -> Void
+        /// Waits the given number of seconds.
+        var pause: (Double) -> Void
 
         static var system: DetachTools {
             DetachTools(run: { try runToolBlocking($0[0], Array($0.dropFirst())) },
-                        pause: { usleep(500_000) })
+                        pause: { usleep(UInt32($0 * 1_000_000)) })
         }
     }
 
@@ -178,7 +179,12 @@ enum Hdiutil {
 
     /// Detaches the image at `imagePath` by its disk device: three plain detaches half a second apart,
     /// then `hdiutil detach -force`, then `diskutil unmountDisk force` followed by `hdiutil detach
-    /// -force`. Returns once the image is no longer attached; throws `DetachFailure` if it still is.
+    /// -force`, then up to `releaseAttempts` more forced detaches `releasePause` seconds apart.
+    /// Returns once the image is no longer attached; throws `DetachFailure` if it still is.
+    ///
+    /// The last phase is for a disk whose volume is unmounted but whose eject stays busy: on loaded
+    /// CI runners something keeps the device itself open for a few seconds after the unmount, and
+    /// the earlier steps run back to back.
     ///
     /// Device numbers are reused as soon as a disk goes away, so a device from an earlier lookup may
     /// by now belong to another disk. Before every command, `hdiutil info` is read again and the
@@ -188,13 +194,20 @@ enum Hdiutil {
     /// When a plain detach fails, records what holds the volume (lsof) and, if a later step
     /// succeeds, writes the attempts to stderr so slow or busy volumes show up in CI logs.
     /// Only call inside `perform` (or with fake `tools` in tests).
+    static let releaseAttempts = 6
+    static let releasePause = 2.0
+
     static func detachBlocking(imagePath: String, tools: DetachTools = .system) throws {
         let list = { try attachedImagesBlocking(run: { try runOrThrow(tools, [hdiutilPath] + $0) }) }
         var attempts: [String] = []
         var holders: [String] = []
 
         func failure(_ reason: String, image: AttachedImage?) -> DetachFailure {
-            if holders.isEmpty, let image { holders = whatHolds(image, tools: tools) }
+            if let image {
+                // What holds it now, after every attempt; the first look may predate the unmount.
+                let now = whatHolds(image, tools: tools)
+                holders = holders.isEmpty ? now : holders + ["at the end:"] + now
+            }
             let info = (try? tools.run([hdiutilPath, "info"]))?.stdout ?? "(hdiutil info failed)"
             return DetachFailure(imagePath: imagePath, reason: reason, attempts: attempts,
                                  holders: holders, info: info)
@@ -242,28 +255,31 @@ enum Hdiutil {
 
         for round in 0..<3 {
             if try attempt(hdiutilPath, ["detach", device]) { return detached() }
-            if round < 2 { tools.pause() }
+            if round < 2 { tools.pause(0.5) }
         }
         if try attempt(hdiutilPath, ["detach", device, "-force"]) { return detached() }
         if try attempt(diskutilPath, ["unmountDisk", "force", device]) { return detached() }
         if try attempt(hdiutilPath, ["detach", device, "-force"]) { return detached() }
+        for _ in 0..<releaseAttempts {
+            tools.pause(releasePause)
+            if try attempt(hdiutilPath, ["detach", device, "-force"]) { return detached() }
+        }
         throw failure("still attached after every attempt", image: image)
     }
 
-    /// Processes with files open on the image's volume, from `lsof <mount point>` (which lists every
-    /// open file on that file system). Never throws: diagnostics must not hide the real error.
+    /// Processes with files open on the image's volume (`lsof <mount point>` lists every open file
+    /// on that file system) or with its device nodes open (which keeps an unmounted disk from
+    /// ejecting). Never throws: diagnostics must not hide the real error.
     static func whatHolds(_ image: AttachedImage, tools: DetachTools) -> [String] {
-        guard !image.mountPoints.isEmpty else {
-            return ["(volume not mounted; devices \(image.devEntries.joined(separator: " ")))"]
+        let targets = image.mountPoints + image.devEntries
+        let label = targets.joined(separator: " ")
+        guard !targets.isEmpty else { return ["(no mount point or device to check)"] }
+        guard let result = try? tools.run([lsofPath, "-n", "-P", "-w", "+c", "0"] + targets) else {
+            return ["\(label): lsof could not run"]
         }
-        return image.mountPoints.flatMap { mount -> [String] in
-            guard let result = try? tools.run([lsofPath, "-n", "-P", "-w", "+c", "0", mount]) else {
-                return ["\(mount): lsof could not run"]
-            }
-            let lines = result.stdout.split(separator: "\n").map(String.init)
-            // lsof exits 1 when nothing is open.
-            return lines.isEmpty ? ["\(mount): nothing open (lsof exit \(result.status))"] : lines
-        }
+        let lines = result.stdout.split(separator: "\n").map(String.init)
+        // lsof exits 1 when nothing is open.
+        return lines.isEmpty ? ["\(label): nothing open (lsof exit \(result.status))"] : lines
     }
 
     private static func runOrThrow(_ tools: DetachTools, _ command: [String]) throws -> Data {

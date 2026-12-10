@@ -159,10 +159,13 @@ private final class FakeDiskSystem {
     /// Runs after each detach or diskutil command, to change the system between attempts.
     var afterCommand: ((FakeDiskSystem) -> Void)?
     var commands: [[String]] = []
-    var pauses = 0
+    /// Forced detaches, after the volume is unmounted, that still fail to eject the disk (something
+    /// holds the device itself).
+    var deviceHeldDetaches = 0
+    var pauses: [Double] = []
 
     var tools: Hdiutil.DetachTools {
-        Hdiutil.DetachTools(run: { self.run($0) }, pause: { self.pauses += 1 })
+        Hdiutil.DetachTools(run: { self.run($0) }, pause: { self.pauses.append($0) })
     }
 
     var detachCommands: [String] {
@@ -197,6 +200,11 @@ private final class FakeDiskSystem {
             return .init(status: 1, stderr: "hdiutil: detach failed - No such file or directory")
         }
         if busy { return .init(status: 16, stderr: "hdiutil: couldn't unmount \"disk9\" - Resource busy") }
+        if deviceHeldDetaches > 0 {
+            deviceHeldDetaches -= 1
+            mounted = false
+            return .init(status: 16, stderr: "hdiutil: couldn't eject \"disk9\" - Resource busy")
+        }
         if unmountOnlyDetaches > 0 {
             unmountOnlyDetaches -= 1
             mounted = false
@@ -254,7 +262,23 @@ struct DetachTests {
         #expect(fake.detachCommands == ["detach /dev/disk9", "detach /dev/disk9", "detach /dev/disk9",
                              "detach /dev/disk9 -force", "unmountDisk force /dev/disk9",
                              "detach /dev/disk9 -force"])
-        #expect(fake.pauses == 2)
+        #expect(fake.pauses == [0.5, 0.5])
+    }
+
+    @Test("a disk whose eject stays busy after the volume is unmounted is retried, paced, until released")
+    func deviceHeldAfterUnmount() throws {
+        let fake = FakeDiskSystem()
+        // Plain and forced detaches unmount it but cannot eject, as seen on loaded CI runners,
+        // until the device is released after four paced retries.
+        fake.deviceHeldDetaches = 3 + 1 + 1 + 3
+        try Hdiutil.detachBlocking(imagePath: FakeDiskSystem.imagePath, tools: fake.tools)
+        #expect(!fake.attached)
+        #expect(fake.detachCommands == ["detach /dev/disk9", "detach /dev/disk9", "detach /dev/disk9",
+                                        "detach /dev/disk9 -force", "unmountDisk force /dev/disk9"]
+                                       + Array(repeating: "detach /dev/disk9 -force", count: 5))
+        #expect(fake.pauses == [0.5, 0.5] + Array(repeating: Hdiutil.releasePause, count: 4))
+        // The device nodes were checked, not only the mount point.
+        #expect(fake.commands.contains { $0[0] == Hdiutil.lsofPath && $0.contains("/dev/disk9") })
     }
 
     @Test("an image that stays attached throws with every attempt's status and stderr, lsof and hdiutil info")
@@ -265,7 +289,8 @@ struct DetachTests {
             try Hdiutil.detachBlocking(imagePath: FakeDiskSystem.imagePath, tools: fake.tools)
         }
         #expect(fake.attached)
-        #expect(error.attempts.count == 6)
+        #expect(error.attempts.count == 6 + Hdiutil.releaseAttempts)
+        #expect(fake.pauses.count == 2 + Hdiutil.releaseAttempts)
         #expect(error.attempts.allSatisfy { $0.contains("exit ") })
         #expect(error.attempts[0].contains("exit 16") && error.attempts[0].contains("Resource busy"))
         let text = error.description

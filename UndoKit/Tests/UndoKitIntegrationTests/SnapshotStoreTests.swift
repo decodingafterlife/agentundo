@@ -98,8 +98,10 @@ struct SnapshotStoreTests {
     func largeFileIsCloned() async throws {
         try await StoreFixture.with { fixture in
             let big = fixture.path("big.bin")
-            try Data(repeating: 0x5A, count: 100 * 1024 * 1024).write(to: URL(fileURLWithPath: big))
-            let originalHash = try hashOf(big)
+            let originalHash = try await offPool {
+                try Data(repeating: 0x5A, count: 100 * 1024 * 1024).write(to: URL(fileURLWithPath: big))
+                return try hashOf(big)
+            }
             let before = try freeBytes(fixture.watched)
             let (folder, result) = try await fixture.store.watch(fixture.watched)
             let after = try freeBytes(fixture.watched)
@@ -108,12 +110,15 @@ struct SnapshotStoreTests {
             #expect(before - after < 5 * 1024 * 1024, "baseline used \(before - after) bytes")
             #expect(try privateSize(copy) < 1024 * 1024)
 
-            let handle = try #require(FileHandle(forUpdatingAtPath: big))
-            try handle.seek(toOffset: 10 * 1024 * 1024)
-            handle.write(Data(repeating: 0x00, count: 1024 * 1024))
-            try handle.close()
-            #expect(try hashOf(copy) == originalHash)
-            #expect(try hashOf(big) != originalHash)
+            let (copyHash, editedHash) = try await offPool {
+                let handle = try #require(FileHandle(forUpdatingAtPath: big))
+                try handle.seek(toOffset: 10 * 1024 * 1024)
+                handle.write(Data(repeating: 0x00, count: 1024 * 1024))
+                try handle.close()
+                return (try hashOf(copy), try hashOf(big))
+            }
+            #expect(copyHash == originalHash)
+            #expect(editedHash != originalHash)
         }
     }
 
@@ -404,13 +409,14 @@ struct SnapshotStoreTests {
         let hooks = StoreTestHooks(cloneError: { $0 == "big.bin" ? EIO : nil })
         try await StoreFixture.with(hooks: hooks) { fixture in
             let big = fixture.path("big.bin")
-            try Data(repeating: 0x42, count: 8 * 1024 * 1024).write(to: URL(fileURLWithPath: big))
+            try await offPool { try Data(repeating: 0x42, count: 8 * 1024 * 1024).write(to: URL(fileURLWithPath: big)) }
             try setDates(big, modified: timespec(tv_sec: 1_700_000_000, tv_nsec: 5), created: timespec(tv_sec: 1_500_000_000, tv_nsec: 7))
             let (folder, result) = try await fixture.store.watch(fixture.watched)
             let entry = try await fixture.entry(folder.id, result, "big.bin")
             #expect(entry.issue == nil)
             let copy = try fixture.copyPath(entry)
-            #expect(try hashOf(copy) == hashOf(big))
+            let (copyHash, bigHash) = try await offPool { (try hashOf(copy), try hashOf(big)) }
+            #expect(copyHash == bigHash)
             #expect(try privateSize(copy) < 1024 * 1024)
             #expect(FileTime(try lstatOf(copy).st_birthtimespec) == FileTime(try lstatOf(big).st_birthtimespec))
             #expect(FileTime(try lstatOf(copy).st_mtimespec) == FileTime(try lstatOf(big).st_mtimespec))
@@ -500,11 +506,14 @@ struct SnapshotStoreTests {
     @Test("a 10,000-file baseline stays fast")
     func baselineSpeed() async throws {
         try await StoreFixture.with { fixture in
-            for directory in 0..<100 {
-                let path = fixture.path("d\(directory)")
-                try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: false)
-                for file in 0..<100 {
-                    try Data("file \(directory)-\(file)".utf8).write(to: URL(fileURLWithPath: path + "/f\(file).txt"))
+            let root = fixture.watched
+            try await offPool {
+                for directory in 0..<100 {
+                    let path = root + "/d\(directory)"
+                    try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: false)
+                    for file in 0..<100 {
+                        try Data("file \(directory)-\(file)".utf8).write(to: URL(fileURLWithPath: path + "/f\(file).txt"))
+                    }
                 }
             }
             let start = ContinuousClock.now
