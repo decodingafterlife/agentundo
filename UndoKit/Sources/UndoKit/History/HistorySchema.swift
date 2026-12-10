@@ -37,6 +37,11 @@ enum HistorySchema {
               uuid TEXT NOT NULL UNIQUE,
               path TEXT NOT NULL,
               root_key TEXT NOT NULL UNIQUE,
+              -- The folder itself (its inode on the store's volume): a different folder at the same
+              -- path is not this one.
+              root_inode INTEGER,
+              -- FSEvents volume UUID and the last event whose changes are recorded: resuming from it
+              -- after a restart is only trusted while the volume UUID is the same.
               device_uuid TEXT,
               case_sensitive INTEGER NOT NULL CHECK (case_sensitive IN (0, 1)),
               added_at INTEGER NOT NULL,
@@ -51,7 +56,7 @@ enum HistorySchema {
               folder_id INTEGER REFERENCES folders(id) ON DELETE RESTRICT,
               created_at INTEGER NOT NULL,
               trigger TEXT NOT NULL CHECK (trigger IN
-                ('baseline', 'change', 'checkpoint', 'before_restore', 'missed_checkpoint')),
+                ('baseline', 'change', 'checkpoint', 'before_restore', 'missed_checkpoint', 'rescan')),
               label TEXT,
               session_id TEXT,
               agent TEXT
@@ -112,6 +117,18 @@ enum HistorySchema {
               folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE RESTRICT,
               started_at INTEGER NOT NULL
             ) STRICT;
+
+            -- Times the agent was not running, from its last sign of life (a heartbeat about once a
+            -- minute, or a clean stop) to its next start. Changes made then were found afterwards,
+            -- without their intermediate versions; a restore to a time inside a gap warns about it.
+            CREATE TABLE gaps (
+              id INTEGER PRIMARY KEY,
+              started_at INTEGER NOT NULL,
+              ended_at INTEGER NOT NULL,
+              kind TEXT NOT NULL CHECK (kind IN ('stopped', 'crashed')),
+              CHECK (ended_at >= started_at)
+            ) STRICT;
+            CREATE INDEX gaps_by_end ON gaps(ended_at);
 
             -- Store copies no entry refers to any more, recorded in the transaction that removed the
             -- entries and deleted by the cleanup job afterwards.

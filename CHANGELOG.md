@@ -24,3 +24,9 @@
   downloaded; unreadable items are flagged. Ignore rules follow a `.gitignore` subset per folder,
   starting from defaults for dependency and cache folders. The store is kept out of Spotlight and
   Time Machine, and locked copies are removed without touching what their symlinks point to.
+- Watcher: watched folders are followed with FSEvents; changes are recorded once they settle (or at
+  once for a checkpoint), renames are recorded as moves, and names keep their exact on-disk
+  spelling. After a restart, changes made meanwhile are replayed from the saved event position, or
+  found by a full rescan when that position cannot be trusted; dropped events also trigger a rescan.
+  A watched folder that disappears is reported and never recorded as deleted. Times when AgentUndo
+  was not running are recorded, so a restore to such a time can say so.

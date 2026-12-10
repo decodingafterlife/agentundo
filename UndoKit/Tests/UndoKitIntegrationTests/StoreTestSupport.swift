@@ -86,6 +86,12 @@ struct StoreFixture {
         return Dictionary(uniqueKeysWithValues: rows.map { ($0.relativePath, $0) })
     }
 
+    /// Entries a capture recorded, by relative path; throws if it recorded nothing.
+    func recorded(_ result: CaptureResult) async throws -> [String: Entry] {
+        guard let snapshot = result.snapshot else { throw MissingCopy(path: "(no snapshot)") }
+        return try await entries(in: snapshot)
+    }
+
     /// Everything that existed at a snapshot, by relative path.
     func tree(_ folder: FolderID, at snapshot: Snapshot) async throws -> [String: Entry] {
         Dictionary(uniqueKeysWithValues: try await journal.tree(folder: folder, at: snapshot.id).map { ($0.relativePath, $0) })

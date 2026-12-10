@@ -10,6 +10,9 @@ public enum SnapshotTrigger: String, Sendable, Codable, CaseIterable {
     case baseline, change, checkpoint
     case beforeRestore = "before_restore"
     case missedCheckpoint = "missed_checkpoint"
+    /// Changes found after the agent was not watching (a restart, dropped events): recorded when
+    /// found, without their intermediate versions.
+    case rescan
 }
 
 /// What a path was at a snapshot. A rename is recorded as `deleted` (with `movedTo`) at the old path
@@ -82,7 +85,14 @@ public struct Folder: Sendable, Equatable {
     /// Absolute path of the folder root, exactly as given.
     public var path: String
     public var caseSensitive: Bool
+    /// FSEvents UUID of the folder's volume when its last event ID was saved (nil: none available).
     public var deviceUUID: String?
+    /// Inode of the folder itself, to tell it from another folder later put at the same path.
+    public var rootInode: UInt64?
+    /// The last FSEvents event ID whose changes are recorded; watching resumes after it.
+    public var lastEventID: UInt64?
+    /// Not watched while paused.
+    public var paused: Bool
     public var addedAt: Date
     /// The folder's ignore rules (`IgnoreRules` syntax), seeded from the defaults when it was added.
     public var ignoreRules: String
@@ -149,9 +159,14 @@ public struct SnapshotDraft: Sendable, Equatable {
     public var sessionID: String?
     public var agent: String?
     public var entries: [EntryDraft]
+    /// The FSEvents event ID these changes bring the folder up to: saved with the snapshot, in the
+    /// same transaction, so watching resumes after it.
+    public var lastEventID: UInt64?
 
     public init(uuid: String = UUID().uuidString, folderID: FolderID?, trigger: SnapshotTrigger,
-                label: String? = nil, sessionID: String? = nil, agent: String? = nil, entries: [EntryDraft]) {
+                label: String? = nil, sessionID: String? = nil, agent: String? = nil, entries: [EntryDraft],
+                lastEventID: UInt64? = nil) {
+        self.lastEventID = lastEventID
         self.uuid = uuid
         self.folderID = folderID
         self.trigger = trigger
@@ -216,6 +231,9 @@ extension Folder: FetchableRecord {
         path = row["path"]
         caseSensitive = row["case_sensitive"]
         deviceUUID = row["device_uuid"]
+        rootInode = (row["root_inode"] as Int64?).map { UInt64(bitPattern: $0) }
+        lastEventID = (row["last_event_id"] as Int64?).map { UInt64(bitPattern: $0) }
+        paused = row["paused"]
         addedAt = DatabaseTime.date(row["added_at"])
         ignoreRules = row["ignore_rules"]
     }
@@ -296,6 +314,10 @@ public enum AlertKind: String, Sendable, Equatable, CaseIterable {
     case missingCopies = "missing_copies"
     /// The history database was damaged and replaced (from a backup, or empty).
     case databaseRecovered = "database_recovered"
+    /// A watched folder is gone from its path (deleted or moved away). Its history is kept.
+    case folderMissing = "folder_missing"
+    /// A different folder now sits at a watched folder's path. It is not watched in its place.
+    case folderReplaced = "folder_replaced"
 }
 
 public struct Alert: Sendable, Equatable {
@@ -367,4 +389,28 @@ public struct Recovery: Sendable, Equatable {
     public var source: Source
     /// Watched folders restored from the folder list (added after the backup, or all of them).
     public var foldersFromList: Int
+}
+
+/// A time the agent was not running: from its last sign of life to its next start.
+public struct Gap: Sendable, Equatable {
+    public enum Kind: String, Sendable, Equatable {
+        /// Stopped cleanly (logout, update, `launchctl` stop).
+        case stopped
+        /// Killed or crashed: the gap starts at the last heartbeat, up to a minute before it ended.
+        case crashed
+    }
+
+    public var id: Int64
+    public var startedAt: Date
+    public var endedAt: Date
+    public var kind: Kind
+}
+
+extension Gap: FetchableRecord {
+    public init(row: Row) throws {
+        id = row["id"]
+        startedAt = DatabaseTime.date(row["started_at"])
+        endedAt = DatabaseTime.date(row["ended_at"])
+        kind = try decode(row, "kind")
+    }
 }

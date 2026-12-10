@@ -1,0 +1,121 @@
+import Foundation
+import os
+import UndoKit
+
+/// A file event source the test drives: it delivers only the events the test sends, with the flags
+/// the test chooses, so tests can drop, coalesce or reorder events, which real FSEvents cannot be
+/// made to do on demand. The disk changes are real; only their reporting is scripted.
+///
+/// Like FSEvents, a new subscription first gets the recorded history after its start ID (events
+/// added with `record`), then an event with `historyDone`, then live events from `send`.
+public final class ScriptedEventSource: FileEventSource {
+    private struct Subscriber {
+        var path: String
+        var since: UInt64
+        var continuation: AsyncStream<FileEventDelivery>.Continuation
+    }
+
+    private struct State {
+        var currentID: UInt64 = 1_000
+        var deviceUUID: String? = "SCRIPTED-VOLUME"
+        var subscribers: [Int: Subscriber] = [:]
+        var nextSubscriber = 0
+        /// Every subscription made: the folder path and the event ID it started after.
+        var subscriptions: [(path: String, since: UInt64)] = []
+        /// Events that "happened" while nothing was subscribed, replayed to the next subscription
+        /// that starts before them.
+        var history: [FileEvent] = []
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    public init() {}
+
+    /// The volume UUID reported for every path (nil: a volume without FSEvents history).
+    public var deviceUUID: String? {
+        get { state.withLock { $0.deviceUUID } }
+        set { state.withLock { $0.deviceUUID = newValue } }
+    }
+
+    /// The current event ID reported.
+    public var currentID: UInt64 {
+        get { state.withLock { $0.currentID } }
+        set { state.withLock { $0.currentID = newValue } }
+    }
+
+    /// The subscriptions made so far: folder path and the event ID each started after.
+    public var subscriptions: [(path: String, since: UInt64)] {
+        state.withLock { $0.subscriptions }
+    }
+
+    /// Delivers `events` (paths absolute) to the subscriptions watching them. Events given without
+    /// an ID get the next ID; the current ID advances past them.
+    public func send(_ events: [FileEvent]) {
+        state.withLock { state in
+            var numbered: [FileEvent] = []
+            for var event in events {
+                if event.id == 0 {
+                    state.currentID += 1
+                    event.id = state.currentID
+                } else {
+                    state.currentID = max(state.currentID, event.id)
+                }
+                numbered.append(event)
+            }
+            for subscriber in state.subscribers.values {
+                let mine = numbered.filter { $0.path == subscriber.path || $0.path.hasPrefix(subscriber.path + "/") }
+                if !mine.isEmpty { subscriber.continuation.yield(.events(mine)) }
+            }
+        }
+    }
+
+    /// Records events as having happened while nothing was watching (numbered like `send`): the next
+    /// subscription starting before them replays them.
+    public func record(_ flags: FileEventFlags, folder: String, _ paths: [String]) {
+        state.withLock { state in
+            for path in paths {
+                state.currentID += 1
+                state.history.append(FileEvent(path: path.isEmpty ? folder : folder + "/" + path, flags: flags,
+                                               id: state.currentID))
+            }
+        }
+    }
+
+    /// Sends one event for each path below `folder` with the given flags.
+    public func send(_ flags: FileEventFlags, folder: String, _ paths: [String], inode: UInt64? = nil) {
+        send(paths.map { FileEvent(path: $0.isEmpty ? folder : folder + "/" + $0, flags: flags, id: 0, inode: inode) })
+    }
+
+    public func subscribe(to path: String, since: UInt64) throws -> FileEventSubscription {
+        let (deliveries, continuation) = AsyncStream.makeStream(of: FileEventDelivery.self)
+        let key = state.withLock { state in
+            let key = state.nextSubscriber
+            state.nextSubscriber += 1
+            state.subscribers[key] = Subscriber(path: path, since: since, continuation: continuation)
+            state.subscriptions.append((path, since))
+            let replay = state.history.filter {
+                $0.id > since && ($0.path == path || $0.path.hasPrefix(path + "/"))
+            }
+            if !replay.isEmpty { continuation.yield(.events(replay)) }
+            continuation.yield(.events([FileEvent(path: path, flags: .historyDone, id: state.currentID)]))
+            return key
+        }
+        let remove: @Sendable () -> Void = { [state] in
+            let removed = state.withLock { $0.subscribers.removeValue(forKey: key) }
+            removed?.continuation.finish()
+        }
+        return FileEventSubscription(deliveries: deliveries, flush: { [state] token in
+            guard let subscriber = state.withLock({ $0.subscribers[key] }) else { return false }
+            if case .enqueued = subscriber.continuation.yield(.flushed(token)) { return true }
+            return false
+        }, cancel: remove)
+    }
+
+    public func currentEventID() -> UInt64 {
+        state.withLock { $0.currentID }
+    }
+
+    public func deviceUUID(of path: String) -> String? {
+        state.withLock { $0.deviceUUID }
+    }
+}

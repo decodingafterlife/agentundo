@@ -22,9 +22,11 @@ private struct HelperDidNotStop: Error, CustomStringConvertible {
 
 private let processQueue = DispatchQueue(label: "SnapshotKillTests.process")
 
-/// Starts the helper, waits until it prints STOPPED, then kills it with SIGKILL. Runs on its own
-/// queue: waiting on a pipe must not block Swift concurrency's threads.
-private func runAndKill(_ arguments: [String]) async throws {
+/// Starts the helper, waits until it prints STOPPED, then kills it with SIGKILL. With `whenReady`,
+/// first waits for its line (such as WATCHING) and runs its action (changing files), then waits
+/// for STOPPED. Runs on its own queue: waiting on a pipe must not block Swift concurrency's threads.
+func runAndKill(_ arguments: [String],
+                whenReady: (line: String, action: @Sendable () throws -> Void)? = nil) async throws {
     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
         processQueue.async {
             continuation.resume(with: Result {
@@ -38,14 +40,24 @@ private func runAndKill(_ arguments: [String]) async throws {
                 let deadline = DispatchWorkItem { kill(process.processIdentifier, SIGKILL) }
                 DispatchQueue.global().asyncAfter(deadline: .now() + 60, execute: deadline)
                 var text = ""
+                var ready = whenReady == nil
+                var failure: (any Error)?
                 while !text.contains("STOPPED\n") {
                     let chunk = output.fileHandleForReading.availableData
                     if chunk.isEmpty { break }
                     text += String(decoding: chunk, as: UTF8.self)
+                    if !ready, let whenReady, text.contains(whenReady.line + "\n") {
+                        ready = true
+                        do { try whenReady.action() } catch {
+                            failure = error
+                            break
+                        }
+                    }
                 }
                 kill(process.processIdentifier, SIGKILL)
                 process.waitUntilExit()
                 deadline.cancel()
+                if let failure { throw failure }
                 guard text.contains("STOPPED\n"), process.terminationReason == .uncaughtSignal,
                       process.terminationStatus == SIGKILL else { throw HelperDidNotStop(output: text) }
             })

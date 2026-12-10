@@ -1,0 +1,500 @@
+import Darwin
+import Foundation
+import os
+import Testing
+@testable import UndoKit
+import UndoTestSupport
+
+/// Short times, so tests do not wait the production 1.5 s for every batch.
+let fastTiming = WatchTiming(quiet: .milliseconds(150), maximumDelay: .seconds(3), renameHold: .milliseconds(300),
+                             retryDelays: [.milliseconds(100)], missingRecheck: .milliseconds(200))
+
+struct Timeout: Error, CustomStringConvertible {
+    var what: String
+    var description: String { "timed out waiting for \(what)" }
+}
+
+/// Polls `condition` until it holds; never a fixed sleep. Generous deadline for loaded CI runners.
+func waitUntil(_ what: String, timeout: Duration = .seconds(20), _ condition: () async throws -> Bool) async throws {
+    let deadline = ContinuousClock.now + timeout
+    while try await !condition() {
+        guard ContinuousClock.now < deadline else { throw Timeout(what: what) }
+        try await Task.sleep(for: .milliseconds(20))
+    }
+}
+
+extension Journal {
+    /// Every snapshot, oldest first.
+    func allSnapshots() async throws -> [Snapshot] {
+        try await withReader { try Snapshot.fetchAll($0, sql: "SELECT * FROM snapshots ORDER BY id") }
+    }
+
+    /// Every entry recorded for `path`, oldest first.
+    func history(of path: String) async throws -> [Entry] {
+        try await withReader {
+            try Entry.fetchAll($0, sql: "SELECT * FROM entries WHERE rel_path = ? ORDER BY id", arguments: [path])
+        }
+    }
+}
+
+/// A clone-error switch a test turns on and off while the store runs.
+final class Switch: Sendable {
+    private let state = OSAllocatedUnfairLock(initialState: false)
+    var isOn: Bool {
+        get { state.withLock { $0 } }
+        set { state.withLock { $0 = newValue } }
+    }
+}
+
+// MARK: - Scripted events
+
+@Suite("Watcher with scripted events", .temporaryAPFSVolume(sizeMegabytes: 300))
+struct ScriptedWatcherTests {
+    private func run(hooks: StoreTestHooks = StoreTestHooks(), files: [String: String] = [:],
+                     prepare: (StoreFixture) throws -> Void = { _ in },
+                     _ body: (StoreFixture, ScriptedEventSource, Watcher, Folder) async throws -> Void) async throws {
+        try await StoreFixture.with(hooks: hooks, files: files) { fixture in
+            try prepare(fixture)
+            let source = ScriptedEventSource()
+            let watcher = Watcher(store: fixture.store, source: source, timing: fastTiming)
+            do {
+                let (folder, _) = try await watcher.watch(fixture.watched)
+                try await body(fixture, source, watcher, folder)
+                await watcher.stop()
+            } catch {
+                await watcher.stop()
+                throw error
+            }
+        }
+    }
+
+    @Test("changes are recorded once events settle, with the last event ID saved alongside")
+    func settles() async throws {
+        try await run { fixture, source, watcher, folder in
+            try fixture.write("a.txt", "one")
+            source.send([.itemCreated, .itemIsFile], folder: folder.path, ["a.txt"])
+            try await waitUntil("a.txt recorded") { try await !fixture.journal.history(of: "a.txt").isEmpty }
+            let snapshot = try #require(try await fixture.journal.allSnapshots().last)
+            #expect(snapshot.trigger == .change)
+            #expect(try await fixture.journal.folder(folder.id)?.lastEventID == source.currentID)
+            #expect(await watcher.status(of: folder.id)?.captures == 1)
+        }
+    }
+
+    @Test("flush records pending changes at once, without waiting for them to settle")
+    func flushNow() async throws {
+        try await StoreFixture.with { fixture in
+            let source = ScriptedEventSource()
+            let slow = WatchTiming(quiet: .seconds(60), maximumDelay: .seconds(120))
+            let watcher = Watcher(store: fixture.store, source: source, timing: slow)
+            let (folder, _) = try await watcher.watch(fixture.watched)
+            try fixture.write("now.txt", "x")
+            source.send([.itemCreated, .itemIsFile], folder: folder.path, ["now.txt"])
+            try await watcher.flush(folder: folder.id)
+            #expect(try await fixture.journal.history(of: "now.txt").count == 1)
+            await watcher.stop()
+        }
+    }
+
+    @Test("dropped events or wrapped IDs: the whole folder is rescanned and every unreported change is found",
+          arguments: [FileEventFlags.userDropped, .kernelDropped, .eventIDsWrapped])
+    func droppedEvents(_ flag: FileEventFlags) async throws {
+        try await run(files: ["edit.txt": "v1", "gone.txt": "x", "old.txt": "y", "src/deep/a.c": "a"]) { fixture, source, watcher, folder in
+            // Real changes that are never reported.
+            try fixture.write("new.txt", "new")
+            try append(fixture.path("edit.txt"), " v2")
+            try remove(fixture.path("gone.txt"))
+            try move(fixture.path("old.txt"), fixture.path("renamed.txt"))
+            try fixture.write("src/deep/b.c", "b")
+            source.send([FileEvent(path: folder.path, flags: flag, id: 0)])
+            try await watcher.flush(folder: folder.id)
+            let status = try #require(await watcher.status(of: folder.id))
+            #expect(status.fullRescans == 1)
+            #expect(try await fixture.journal.allSnapshots().last?.trigger == .rescan)
+            #expect(try await fixture.journal.history(of: "renamed.txt").last?.movedFrom == "old.txt")
+            try await fixture.expectHistoryMatchesDisk(folder.id)
+        }
+    }
+
+    @Test("MustScanSubDirs on a subfolder rescans that subfolder only")
+    func mustScanSubfolder() async throws {
+        try await run(files: ["src/a.c": "a", "docs/a.md": "a"]) { fixture, source, watcher, folder in
+            try fixture.write("src/b.c", "b")
+            try fixture.write("docs/b.md", "b")  // never reported, and outside the subfolder
+            source.send([.mustScanSubDirs], folder: folder.path, ["src"])
+            try await watcher.flush(folder: folder.id)
+            #expect(try await fixture.journal.history(of: "src/b.c").count == 1)
+            #expect(try await fixture.journal.history(of: "docs/b.md").isEmpty)
+            #expect(await watcher.status(of: folder.id)?.fullRescans == 0)
+        }
+    }
+
+    @Test("coalesced events (one per path, every flag set, in any order) record exactly the final state")
+    func coalescedEvents() async throws {
+        try await run(files: ["c.txt": "c", "keep.txt": "k"], prepare: { fixture in
+            for index in 0..<200 { try fixture.write("lib/f\(index).txt", "\(index)") }
+        }) { fixture, source, watcher, folder in
+            #expect(try await fixture.journal.history(of: "lib/f199.txt").count == 1)
+            let before = try await fixture.journal.allSnapshots().count
+            // What happened: create a, rename it to b, edit b, delete c, rename lib to vendor.
+            try fixture.write("a.txt", "a")
+            try move(fixture.path("a.txt"), fixture.path("b.txt"))
+            try append(fixture.path("b.txt"), "+")
+            try remove(fixture.path("c.txt"))
+            try move(fixture.path("lib"), fixture.path("vendor"))
+            // What is reported: everything coalesced into one event per path, out of order.
+            let every: FileEventFlags = [.itemCreated, .itemRemoved, .itemRenamed, .itemModified, .itemIsFile]
+            source.send(every, folder: folder.path, ["vendor", "c.txt", "b.txt", "lib", "a.txt"])
+            try await watcher.flush(folder: folder.id)
+            #expect(try await fixture.journal.allSnapshots().count == before + 1)
+            #expect(try await fixture.journal.history(of: "vendor/f7.txt").last?.movedFrom == "lib/f7.txt")
+            #expect(try await fixture.journal.history(of: "a.txt").isEmpty)  // never recorded: it no longer exists
+            try await fixture.expectHistoryMatchesDisk(folder.id)
+        }
+    }
+
+    @Test("ignored paths' events record nothing")
+    func ignoredEvents() async throws {
+        try await run { fixture, source, watcher, folder in
+            let before = try await fixture.journal.allSnapshots().count
+            try fixture.write("node_modules/x/index.js", "x")
+            try fixture.write(".DS_Store", "x")
+            source.send([.itemCreated, .itemIsFile], folder: folder.path, ["node_modules/x/index.js", ".DS_Store"])
+            try await watcher.flush(folder: folder.id)
+            #expect(try await fixture.journal.allSnapshots().count == before)
+        }
+    }
+
+    @Test("after a clean stop, watching resumes from the saved event ID and the replay is recorded as found after restart")
+    func resume() async throws {
+        try await StoreFixture.with(files: ["a.txt": "a"]) { fixture in
+            let source = ScriptedEventSource()
+            let first = Watcher(store: fixture.store, source: source, timing: fastTiming)
+            let (folder, _) = try await first.watch(fixture.watched)
+            await first.stop()
+            let saved = try #require(try await fixture.journal.folder(folder.id)?.lastEventID)
+
+            try fixture.write("while-stopped.txt", "x")
+            // FSEvents keeps what happened meanwhile, and replays it to a subscription from the saved ID.
+            source.record([.itemCreated, .itemIsFile], folder: folder.path, ["while-stopped.txt"])
+            let second = Watcher(store: fixture.store, source: source, timing: fastTiming)
+            try await second.start()
+            #expect(source.subscriptions.last?.since == saved)
+            try await second.flush(folder: folder.id)
+            let status = try #require(await second.status(of: folder.id))
+            #expect(status.resumes == 1 && status.fullRescans == 0)
+            #expect(try await fixture.journal.allSnapshots().last?.trigger == .rescan)
+            try await fixture.expectHistoryMatchesDisk(folder.id)
+            await second.stop()
+        }
+    }
+
+    enum Untrusted: String, CaseIterable, Sendable {
+        case savedIDNewerThanCurrent, volumeUUIDChanged, noVolumeUUID
+    }
+
+    @Test("when the saved event history cannot be trusted, the folder is rescanned at start and nothing is missed",
+          arguments: Untrusted.allCases)
+    func untrustedHistory(_ reason: Untrusted) async throws {
+        try await StoreFixture.with(files: ["a.txt": "a", "b.txt": "b"]) { fixture in
+            let source = ScriptedEventSource()
+            let first = Watcher(store: fixture.store, source: source, timing: fastTiming)
+            let (folder, _) = try await first.watch(fixture.watched)
+            await first.stop()
+
+            try fixture.write("new.txt", "n")
+            try remove(fixture.path("b.txt"))
+            switch reason {
+            case .savedIDNewerThanCurrent:
+                try await fixture.journal.setEventState(folder: folder.id, lastEventID: source.currentID + 1_000,
+                                                        deviceUUID: source.deviceUUID)
+            case .volumeUUIDChanged: source.deviceUUID = "ANOTHER-VOLUME"
+            case .noVolumeUUID: source.deviceUUID = nil
+            }
+            let second = Watcher(store: fixture.store, source: source, timing: fastTiming)
+            try await second.start()
+            try await second.flush(folder: folder.id)
+            #expect(await second.status(of: folder.id)?.fullRescans == 1)
+            #expect(await second.status(of: folder.id)?.resumes == 0)
+            #expect(source.subscriptions.last?.since == source.currentID)  // from now, not the saved ID
+            #expect(try await fixture.journal.allSnapshots().last?.trigger == .rescan)
+            try await fixture.expectHistoryMatchesDisk(folder.id)
+            await second.stop()
+        }
+    }
+
+    @Test("a folder moved away is marked missing, keeps its history, records no deletions, and is watched again when back")
+    func missingFolder() async throws {
+        try await run(files: ["a.txt": "a"]) { fixture, source, watcher, folder in
+            let snapshots = try await fixture.journal.allSnapshots().count
+            try move(fixture.watched, fixture.watched + "-away")
+            source.send([FileEvent(path: folder.path, flags: .rootChanged, id: 0)])
+            try await waitUntil("missing") { await watcher.status(of: folder.id)?.state == .missing }
+            #expect(try await fixture.journal.activeAlerts().contains { $0.kind == AlertKind.folderMissing.rawValue })
+            #expect(try await fixture.journal.allSnapshots().count == snapshots)  // nothing recorded as deleted
+
+            #expect(FileManager.default.createFile(atPath: fixture.watched + "-away/added-while-away.txt", contents: Data("x".utf8)))
+            try move(fixture.watched + "-away", fixture.watched)
+            try await waitUntil("watched again") { await watcher.status(of: folder.id)?.state == .watching }
+            try await watcher.flush(folder: folder.id)
+            #expect(try await fixture.journal.history(of: "added-while-away.txt").count == 1)
+            try await fixture.expectHistoryMatchesDisk(folder.id)
+        }
+    }
+
+    @Test("a different folder at the watched path is not taken for it")
+    func replacedFolder() async throws {
+        try await run(files: ["a.txt": "a"]) { fixture, source, watcher, folder in
+            try move(fixture.watched, fixture.watched + "-away")
+            #expect(mkdir(fixture.watched, 0o755) == 0)
+            try fixture.write("impostor.txt", "x")
+            source.send([FileEvent(path: folder.path, flags: .rootChanged, id: 0)])
+            try await waitUntil("replaced") { await watcher.status(of: folder.id)?.state == .replaced }
+            #expect(try await fixture.journal.activeAlerts().contains { $0.kind == AlertKind.folderReplaced.rawValue })
+            #expect(try await fixture.journal.history(of: "impostor.txt").isEmpty)
+            #expect(try await fixture.journal.history(of: "a.txt").last?.kind == .file)
+        }
+    }
+
+    @Test("a capture that fails keeps its changes and is retried until it succeeds")
+    func retry() async throws {
+        let failing = Switch()
+        // EXDEV from cloning fails the capture (a copy is a clone or nothing).
+        let hooks = StoreTestHooks(cloneError: { _ in failing.isOn ? EXDEV : nil })
+        try await StoreFixture.with(hooks: hooks) { fixture in
+            let source = ScriptedEventSource()
+            let watcher = Watcher(store: fixture.store, source: source, timing: fastTiming)
+            let (folder, _) = try await watcher.watch(fixture.watched)
+            failing.isOn = true
+            try fixture.write("later.txt", "x")
+            source.send([.itemCreated, .itemIsFile], folder: folder.path, ["later.txt"])
+            await #expect(throws: WatchFailure.self) { try await watcher.flush(folder: folder.id) }
+            if case .failing = await watcher.status(of: folder.id)?.state {} else { Issue.record("not failing") }
+            #expect(try await fixture.journal.history(of: "later.txt").isEmpty)
+            failing.isOn = false
+            try await waitUntil("retried") { try await fixture.journal.history(of: "later.txt").count == 1 }
+            try await waitUntil("watching again") { await watcher.status(of: folder.id)?.state == .watching }
+            await watcher.stop()
+        }
+    }
+}
+
+// MARK: - Real FSEvents
+
+@Suite("Watcher with FSEvents", .temporaryAPFSVolume(sizeMegabytes: 300))
+struct FSEventsWatcherTests {
+    @Test("creates, edits, deletes, renames, a folder rename and a case-only rename end up exactly as on disk")
+    func everyday() async throws {
+        try await StoreFixture.with(files: ["edit.txt": "v1", "gone.txt": "x", "old.txt": "o", "readme.md": "r"]) { fixture in
+            for index in 0..<200 { try fixture.write("lib/f\(index).txt", "\(index)") }
+            let watcher = Watcher(store: fixture.store, timing: fastTiming)
+            let (folder, _) = try await watcher.watch(fixture.watched)
+            try fixture.write("new.txt", "n")
+            try append(fixture.path("edit.txt"), " v2")
+            try remove(fixture.path("gone.txt"))
+            try move(fixture.path("old.txt"), fixture.path("renamed.txt"))
+            try move(fixture.path("lib"), fixture.path("vendor"))
+            try move(fixture.path("readme.md"), fixture.path("README.md"))
+            try await watcher.flush(folder: folder.id)
+            try await waitUntil("vendor recorded") { try await fixture.journal.history(of: "vendor/f3.txt").count == 1 }
+            #expect(try await fixture.journal.history(of: "renamed.txt").last?.movedFrom == "old.txt")
+            #expect(try await fixture.journal.history(of: "vendor/f3.txt").last?.movedFrom == "lib/f3.txt")
+            try await fixture.expectHistoryMatchesDisk(folder.id)
+            await watcher.stop()
+        }
+    }
+
+    @Test("an editor save is a new version; 1,000 rapid writes settle into a few snapshots with the final content")
+    func savesAndChurn() async throws {
+        try await StoreFixture.with(files: ["notes.md": "v1"]) { fixture in
+            let watcher = Watcher(store: fixture.store, timing: fastTiming)
+            let (folder, _) = try await watcher.watch(fixture.watched)
+            let before = try await fixture.journal.allSnapshots().count
+            try fixture.write("notes.md.tmp", "v2")
+            try move(fixture.path("notes.md.tmp"), fixture.path("notes.md"))
+            let log = fixture.path("app.log")
+            try await offPool {
+                for line in 0..<1_000 {
+                    let fd = open(log, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+                    let bytes = Array("line \(line)\n".utf8)
+                    _ = Darwin.write(fd, bytes, bytes.count)
+                    close(fd)
+                }
+            }
+            // Not flushed: the watcher records on its own once events settle.
+            try await waitUntil("final log recorded") {
+                guard let entry = try await fixture.journal.history(of: "app.log").last, let stored = entry.storedPath else { return false }
+                return (try? String(contentsOfFile: fixture.layout.path(of: stored), encoding: .utf8))?.hasSuffix("line 999\n") == true
+            }
+            let snapshots = try await fixture.journal.allSnapshots().count - before
+            #expect(snapshots >= 1 && snapshots <= 20, "\(snapshots) snapshots")
+            #expect(try await fixture.journal.history(of: "notes.md").last?.movedFrom == nil)
+            try await fixture.expectHistoryMatchesDisk(folder.id)
+            await watcher.stop()
+        }
+    }
+
+    @Test("no feedback loop: one edit makes exactly one snapshot, and the events of our own clones record nothing more")
+    func noFeedbackLoop() async throws {
+        try await StoreFixture.with(files: ["a.txt": "v1", "b.txt": "b"]) { fixture in
+            let watcher = Watcher(store: fixture.store, timing: fastTiming)
+            let (folder, _) = try await watcher.watch(fixture.watched)
+            // The baseline's clones produce events on the watched files; let them be absorbed first.
+            try await waitForQuiet(fixture.journal, watcher, folder.id)
+            let before = try await fixture.journal.allSnapshots().count
+            let statusBefore = try #require(await watcher.status(of: folder.id))
+            let capturesBefore = statusBefore.captures
+            // A disk image has no volume UUID, so the new folder is rescanned once after its baseline
+            // (changes made during the baseline cannot be replayed); that happened before this point.
+            #expect(statusBefore.fullRescans == 1)
+
+            try append(fixture.path("a.txt"), " v2")
+            try await waitUntil("edit recorded") { try await fixture.journal.history(of: "a.txt").count == 2 }
+            #expect(try await fixture.journal.allSnapshots().count == before + 1)
+
+            // Over the next 5 s the clone of a.txt produces its own event; the capture it causes finds
+            // nothing changed and records nothing.
+            try await Task.sleep(for: .seconds(5))
+            let snapshots = try await fixture.journal.allSnapshots()
+            #expect(snapshots.count == before + 1, "\(snapshots.dropFirst(before).map(\.trigger))")
+            #expect(try await fixture.journal.history(of: "a.txt").count == 2)
+            #expect(try await fixture.journal.history(of: "b.txt").count == 1)
+            let status = try #require(await watcher.status(of: folder.id))
+            #expect(status.state == .watching, "\(status.state)")
+            #expect(status.fullRescans == statusBefore.fullRescans, "\(status.fullRescans) full rescans")
+            // Bounded: the edit's capture plus at most a few absorbing ones, never a loop.
+            #expect(status.captures - capturesBefore <= 3, "\(status.captures - capturesBefore) captures")
+            #expect(try await fixture.journal.pendingSnapshots().isEmpty)
+            try await fixture.expectHistoryMatchesDisk(folder.id)
+            await watcher.stop()
+        }
+    }
+
+    /// Waits until the watcher has nothing pending and its capture count stayed the same for 1 s.
+    private func waitForQuiet(_ journal: Journal, _ watcher: Watcher, _ folder: FolderID) async throws {
+        var last = -1
+        var stableSince = ContinuousClock.now
+        try await waitUntil("watcher quiet") {
+            let captures = await watcher.status(of: folder)?.captures ?? -1
+            if captures != last {
+                last = captures
+                stableSince = .now
+            }
+            return ContinuousClock.now - stableSince >= .seconds(1)
+        }
+    }
+
+    @Test("on a volume without FSEvents history (a disk image), a restart rescans and finds changes made while stopped")
+    func noHistoryVolume() async throws {
+        try await StoreFixture.with(files: ["a.txt": "a"]) { fixture in
+            let first = Watcher(store: fixture.store, timing: fastTiming)
+            let (folder, _) = try await first.watch(fixture.watched)
+            #expect(FSEventsSource().deviceUUID(of: fixture.watched) == nil)
+            await first.stop()
+            try fixture.write("while-stopped.txt", "x")
+            try remove(fixture.path("a.txt"))
+            let second = Watcher(store: fixture.store, timing: fastTiming)
+            try await second.start()
+            try await second.flush(folder: folder.id)
+            #expect(await second.status(of: folder.id)?.fullRescans == 1)
+            try await fixture.expectHistoryMatchesDisk(folder.id)
+            await second.stop()
+        }
+    }
+}
+
+// MARK: - Startup volume (where FSEvents keeps history)
+
+/// The engine and a watched folder in a temporary directory on the startup volume: FSEvents keeps
+/// history there (it does not on disk images), so replay after a restart can be tested for real.
+struct StartupVolumeFixture {
+    let directory: URL
+    let locations: EngineLocations
+    let watched: String
+
+    init() throws {
+        let base = URL(fileURLWithPath: canonicalTemporaryDirectory(), isDirectory: true)
+        directory = base.appendingPathComponent("agentundo-startup-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        locations = EngineLocations(root: directory.appendingPathComponent("data", isDirectory: true))
+        try FileManager.default.createDirectory(at: locations.root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        watched = directory.appendingPathComponent("watched").path
+        try FileManager.default.createDirectory(atPath: watched, withIntermediateDirectories: false)
+    }
+
+    func remove() { try? FileManager.default.removeItem(at: directory) }
+
+    func write(_ relative: String, _ contents: String) throws {
+        let fd = open(watched + "/" + relative, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        let bytes = Array(contents.utf8)
+        guard Darwin.write(fd, bytes, bytes.count) == bytes.count else { throw POSIXError(.EIO) }
+    }
+}
+
+func canonicalTemporaryDirectory() -> String {
+    guard let resolved = realpath(FileManager.default.temporaryDirectory.path, nil) else {
+        return FileManager.default.temporaryDirectory.path
+    }
+    defer { free(resolved) }
+    return String(cString: resolved)
+}
+
+@Suite("Watcher resuming from FSEvents history")
+struct FSEventsResumeTests {
+    @Test("after a clean stop, changes made while stopped are replayed by FSEvents, not found by a rescan")
+    func replayAfterCleanStop() async throws {
+        let fixture = try StartupVolumeFixture()
+        defer { fixture.remove() }
+        try fixture.write("a.txt", "a")
+        try fixture.write("b.txt", "b")
+        let clock = TestWallClock()
+        do {
+            let journal = try await HistoryStartup.open(locations: fixture.locations, clock: clock).journal
+            let store = try await SnapshotStore.open(journal: journal, locations: fixture.locations)
+            try await journal.beginRun()
+            let watcher = Watcher(store: store, timing: fastTiming)
+            _ = try await watcher.watch(fixture.watched)
+            await watcher.stop()
+            try await journal.endRun()
+            try await journal.close()
+        }
+        try await offPool { [fixture] in
+            try fixture.write("while-stopped.txt", "x")
+            try UndoKitIntegrationTests.remove(fixture.watched + "/b.txt")
+            try move(fixture.watched + "/a.txt", fixture.watched + "/a-renamed.txt")
+        }
+        clock.advance(by: 600)
+
+        let journal = try await HistoryStartup.open(locations: fixture.locations, clock: clock).journal
+        let store = try await SnapshotStore.open(journal: journal, locations: fixture.locations)
+        let gap = try #require(try await journal.beginRun())
+        #expect(gap.kind == .stopped)
+        // FSEvents replays only what it has written to its log; the last changes before the restart
+        // can arrive just after HistoryDone, as live events. The production quiet time (1.5 s) keeps
+        // them in the replayed batch; the test's 150 ms would not, reliably.
+        let watcher = Watcher(store: store, timing: WatchTiming(quiet: .seconds(1), maximumDelay: .seconds(5)))
+        try await watcher.start()
+        let folder = try #require(try await journal.folders().first)
+        // Not flushed: at a real start, nothing forces recording before events settle. (FSEvents
+        // may deliver the newest of the stopped-time changes after HistoryDone, as live events; the
+        // settle time and the rename hold keep them in the same batch as the replayed ones.)
+        try await waitUntil("replay recorded") {
+            let created = try await journal.history(of: "while-stopped.txt"), renamed = try await journal.history(of: "a-renamed.txt")
+            return !created.isEmpty && !renamed.isEmpty
+        }
+        let after = try await journal.allSnapshots().dropFirst()  // after the baseline
+        #expect(after.count == 1, "\(after.map(\.trigger))")
+        let status = try #require(await watcher.status(of: folder.id))
+        #expect(status.resumes == 1 && status.fullRescans == 0)
+        #expect(try await journal.history(of: "while-stopped.txt").count == 1)
+        #expect(try await journal.history(of: "a-renamed.txt").last?.movedFrom == "a.txt")
+        #expect(try await journal.allSnapshots().last?.trigger == .rescan)
+        try await expectHistoryMatchesDisk(journal: journal, folder: folder.id, watched: fixture.watched,
+                                           layout: StoreLayout(root: fixture.locations.storeRoot))
+        await watcher.stop()
+        try await journal.close()
+    }
+}

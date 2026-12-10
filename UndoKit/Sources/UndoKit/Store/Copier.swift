@@ -66,6 +66,8 @@ struct CopyOutcome: Sendable {
     var directories = 0
     var unchanged = 0
     var deletionsRecorded = 0
+    /// Renames found (pairs of a deleted entry with `movedTo` and a new one with `movedFrom`).
+    var renames = 0
     var dataless: [String] = []
     var unreadable: [String] = []
     var skippedSpecial: [String] = []
@@ -94,6 +96,13 @@ struct CopyOutcome: Sendable {
 ///   Mount points inside the folder and the engine's own data are not walked into.
 /// - An item unchanged since its newest entry (same kind, inode, size, mode, flags, modification and
 ///   change times) is not copied again.
+/// - Paths given to `capture(paths:)` are looked up with the names as they are on disk
+///   (`ATTR_CMN_NAME`), so an entry never takes another case or Unicode form of its name from the
+///   caller (after a case-only rename, the old spelling still finds the file).
+/// - Renames are found by inode within one capture: a path whose item is gone and a newly seen path
+///   holding the same item (same inode, kind and creation date) are recorded as a rename (`movedTo`
+///   on the deleted entry, `movedFrom` on the new one). The new path always gets its own clone: a
+///   rename changes the item's change time, so a copy made before it cannot be shown to still match.
 final class Copier {
     private let job: CopyJob
     private var outcome = CopyOutcome()
@@ -138,7 +147,44 @@ final class Copier {
         case .paths(let roots):
             for root in roots { try capture(root, from: rootFD, destination: destination) }
         }
+        pairRenames()
         return outcome
+    }
+
+    /// Marks deletions and new paths holding the same item as renames. A path counts as new when the
+    /// history's newest entry for it is missing, deleted, or of another item. Inode numbers are not
+    /// reused on APFS while the item exists; the kind and creation date must match as well.
+    private func pairRenames() {
+        struct Item: Hashable {
+            var inode: UInt64
+            var kind: EntryKind
+            var btimeSeconds: Int64?
+            var btimeNanoseconds: Int64?
+            init(_ inode: UInt64, _ kind: EntryKind, _ btime: FileTime?) {
+                self.inode = inode
+                self.kind = kind
+                btimeSeconds = btime.map { Int64($0.seconds) }
+                btimeNanoseconds = btime.map { Int64($0.nanoseconds) }
+            }
+        }
+        var newPaths: [Item: Int] = [:]
+        var ambiguous = Set<Item>()
+        for (index, draft) in outcome.entries.enumerated() where draft.kind != .deleted {
+            guard let inode = draft.inode else { continue }
+            let key = (try? PathKey.key(for: draft.relativePath, caseSensitive: job.rules.caseSensitive)) ?? ""
+            if let previous = job.current[key], previous.kind != .deleted, previous.inode == inode { continue }
+            let item = Item(inode, draft.kind, draft.btime)
+            if newPaths.updateValue(index, forKey: item) != nil { ambiguous.insert(item) }  // hard links
+        }
+        for (index, draft) in outcome.entries.enumerated() where draft.kind == .deleted {
+            let key = (try? PathKey.key(for: draft.relativePath, caseSensitive: job.rules.caseSensitive)) ?? ""
+            guard let old = job.current[key], old.kind != .deleted, let inode = old.inode else { continue }
+            let item = Item(inode, old.kind, old.btime)
+            guard !ambiguous.contains(item), let target = newPaths.removeValue(forKey: item) else { continue }
+            outcome.entries[index].movedTo = outcome.entries[target].relativePath
+            outcome.entries[target].movedFrom = draft.relativePath
+            outcome.renames += 1
+        }
     }
 
     // MARK: Walking
@@ -264,8 +310,12 @@ final class Copier {
         defer { close(directoryFD) }
         var destination = rootDestination
         var parentPath = ""
-        for component in components.dropLast() {
-            keys.append(PathKey.componentKey(Substring(component), caseSensitive: job.rules.caseSensitive))
+        for given in components.dropLast() {
+            keys.append(PathKey.componentKey(Substring(given), caseSensitive: job.rules.caseSensitive))
+            guard let component = try Self.nameOnDisk(given, in: directoryFD, path: path) else {
+                recordDeletions(under: rootKey)  // gone
+                return
+            }
             parentPath = parentPath.isEmpty ? component : parentPath + "/" + component
             var info = stat()
             guard fstatat(directoryFD, component, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
@@ -290,10 +340,34 @@ final class Copier {
             directoryFD = next
             destination = Destination(parent: destination, name: component)
         }
-        let name = components.last!
-        keys.append(PathKey.componentKey(Substring(name), caseSensitive: job.rules.caseSensitive))
-        try visit(name, in: directoryFD, path: path, keys: keys, destination: destination, recordAll: true)
+        keys.append(PathKey.componentKey(Substring(components.last!), caseSensitive: job.rules.caseSensitive))
+        if let name = try Self.nameOnDisk(components.last!, in: directoryFD, path: path) {
+            let exactPath = parentPath.isEmpty ? name : parentPath + "/" + name
+            try visit(name, in: directoryFD, path: exactPath, keys: keys, destination: destination, recordAll: true)
+        }
         recordDeletions(under: rootKey)
+    }
+
+    /// The name of the item `name` finds in the directory, as it is on disk: the volume may find it
+    /// under another case or Unicode form. Nil if there is no such item. Never follows a symlink.
+    static func nameOnDisk(_ name: String, in directoryFD: Int32, path: String) throws -> String? {
+        var request = StoreUnlock.attributes(common: ATTR_CMN_NAME)
+        // Length, attribute reference, then the name: at most 255 UTF-16 units, up to 3 bytes each.
+        var buffer = [UInt8](repeating: 0, count: 4 + MemoryLayout<attrreference_t>.size + 1024)
+        guard getattrlistat(directoryFD, name, &request, &buffer, buffer.count, UInt(FSOPT_NOFOLLOW)) == 0 else {
+            switch errno {
+            case ENOENT, ENOTDIR: return nil
+            default: throw StoreFiles.Problem.system("getattrlistat", path: path, errno: errno)
+            }
+        }
+        // Read from raw bytes: the reply is packed (the reference starts at offset 4).
+        return buffer.withUnsafeBytes { raw -> String? in
+            let reference = raw.loadUnaligned(fromByteOffset: 4, as: attrreference_t.self)
+            let start = 4 + Int(reference.attr_dataoffset)
+            let end = start + Int(reference.attr_length) - 1  // without the terminating NUL
+            guard reference.attr_length > 1, end <= raw.count else { return nil }
+            return String(decoding: raw[start..<end], as: UTF8.self)
+        }
     }
 
     /// Records a `deleted` entry for each path the history has (at or below `rootKey`, or anywhere)

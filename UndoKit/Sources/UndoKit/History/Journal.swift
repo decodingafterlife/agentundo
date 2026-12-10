@@ -52,7 +52,7 @@ public actor Journal {
     }
 
     let pool: DatabasePool
-    private let clock: any WallClock
+    let clock: any WallClock
     private let foldersList: URL?
 
     private static let openQueue = DispatchQueue(label: "UndoKit.Journal.open")
@@ -215,7 +215,7 @@ public actor Journal {
     /// Records a newly watched folder. `caseSensitive` describes the folder's volume
     /// (`PathKey.volumeIsCaseSensitive`). `ignoreRules` must parse (`IgnoreRules`); every folder
     /// starts with its own copy of the defaults.
-    public func addFolder(path: String, caseSensitive: Bool, deviceUUID: String? = nil,
+    public func addFolder(path: String, caseSensitive: Bool, deviceUUID: String? = nil, rootInode: UInt64? = nil,
                           ignoreRules: String = IgnoreRules.defaultText) async throws -> Folder {
         guard path.hasPrefix("/"), path.count > 1 else { throw Problem.notAbsolute(path) }
         _ = try IgnoreRules(ignoreRules, caseSensitive: caseSensitive)
@@ -229,9 +229,11 @@ public actor Journal {
         let foldersList = foldersList
         return try await pool.write { db in
             try db.execute(sql: """
-                INSERT INTO folders (uuid, path, root_key, device_uuid, case_sensitive, added_at, ignore_rules)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """, arguments: [uuid, path, rootKey, deviceUUID, caseSensitive, addedAt, ignoreRules])
+                INSERT INTO folders (uuid, path, root_key, device_uuid, root_inode, case_sensitive, added_at,
+                  ignore_rules)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """, arguments: [uuid, path, rootKey, deviceUUID, rootInode.map { Int64(bitPattern: $0) },
+                                 caseSensitive, addedAt, ignoreRules])
             let folder = try Folder.fetchOne(db, sql: "SELECT * FROM folders WHERE id = ?",
                                              arguments: [db.lastInsertedRowID])!
             // Written inside the transaction: if the list cannot be written, the folder is not added.
@@ -251,6 +253,26 @@ public actor Journal {
             _ = try IgnoreRules(text, caseSensitive: caseSensitive)
             try db.execute(sql: "UPDATE folders SET ignore_rules = ? WHERE id = ?", arguments: [text, folder])
             if let foldersList { try FolderList.write(try Self.folderListEntries(db), to: foldersList) }
+        }
+    }
+
+    /// Saves where watching a folder has got to: the last FSEvents event whose changes are recorded,
+    /// and the volume UUID it belongs to (event IDs mean nothing on another volume or after the
+    /// volume's event history was reset). A nil `lastEventID` means "rescan before trusting events".
+    public func setEventState(folder: FolderID, lastEventID: UInt64?, deviceUUID: String?) async throws {
+        try await pool.write { db in
+            try db.execute(sql: "UPDATE folders SET last_event_id = ?, device_uuid = ? WHERE id = ?",
+                           arguments: [lastEventID.map { Int64(bitPattern: $0) }, deviceUUID, folder])
+            guard db.changesCount == 1 else { throw Problem.unknownFolder(folder) }
+        }
+    }
+
+    /// Records which folder sits at a watched folder's path (its inode on the store's volume).
+    public func setRootInode(folder: FolderID, _ inode: UInt64) async throws {
+        try await pool.write { db in
+            try db.execute(sql: "UPDATE folders SET root_inode = ? WHERE id = ?",
+                           arguments: [Int64(bitPattern: inode), folder])
+            guard db.changesCount == 1 else { throw Problem.unknownFolder(folder) }
         }
     }
 
@@ -379,6 +401,10 @@ public actor Journal {
                                  draft.label, draft.sessionID, draft.agent])
             let snapshotID = db.lastInsertedRowID
             try db.execute(sql: "DELETE FROM pending_snapshots WHERE uuid = ?", arguments: [draft.uuid])
+            if let eventID = draft.lastEventID, let folderID = draft.folderID {
+                try db.execute(sql: "UPDATE folders SET last_event_id = ? WHERE id = ?",
+                               arguments: [Int64(bitPattern: eventID), folderID])
+            }
 
             let supersede = try db.cachedStatement(sql: """
                 UPDATE entries SET superseded_at = ?
@@ -409,7 +435,7 @@ public actor Journal {
     }
 
     private static func validate(_ draft: SnapshotDraft) throws {
-        if draft.folderID == nil, !draft.entries.isEmpty {
+        if draft.folderID == nil, !draft.entries.isEmpty || draft.lastEventID != nil {
             throw Problem.invalidEntry("entries need a folder")
         }
         for entry in draft.entries {

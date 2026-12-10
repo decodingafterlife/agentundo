@@ -67,8 +67,9 @@ public actor SnapshotStore {
     // MARK: Operations
 
     /// Starts watching `path`: checks it can be watched (`WatchRefusal`), records the folder with the
-    /// default ignore rules, and takes its baseline snapshot.
-    public func watch(_ path: String) async throws -> (folder: Folder, baseline: CaptureResult) {
+    /// default ignore rules, and takes its baseline snapshot. `eventID`, read before the baseline
+    /// started, is saved with it: changes made during the baseline are replayed after it.
+    public func watch(_ path: String, eventID: UInt64? = nil) async throws -> (folder: Folder, baseline: CaptureResult) {
         let layout = layout
         let dataRoot = locations.root.path
         let target = try await StoreFiles.perform {
@@ -80,32 +81,48 @@ public actor SnapshotStore {
             throw WatchRefusal.alreadyWatched(target.path)
         }
         let folder = try await journal.addFolder(path: target.path, caseSensitive: target.caseSensitive,
-                                                 deviceUUID: target.deviceUUID)
-        return (folder, try await baseline(folder: folder.id))
+                                                 deviceUUID: target.deviceUUID, rootInode: UInt64(target.identity.inode))
+        return (folder, try await baseline(folder: folder.id, eventID: eventID))
     }
 
     /// Copies everything in the folder that the history does not already describe, and records
     /// what is gone as deleted.
-    public func baseline(folder: FolderID) async throws -> CaptureResult {
+    public func baseline(folder: FolderID, eventID: UInt64? = nil) async throws -> CaptureResult {
         try await serialized { store in
             let folder = try await store.folder(folder)
             return try await store.run(folder, scope: .everything, rules: try Self.rules(of: folder),
-                                       trigger: .baseline, label: nil, sessionID: nil, agent: nil)
+                                       trigger: .baseline, label: nil, sessionID: nil, agent: nil,
+                                       events: eventID.map { EventState(id: $0, deviceUUID: folder.deviceUUID) })
+        }
+    }
+
+    /// Compares the whole folder with its history after watching was interrupted (a restart without
+    /// usable FSEvents history, dropped events): records what changed and what is gone with trigger
+    /// `rescan`, then saves `eventID` and the volume's `deviceUUID` as where watching resumes.
+    public func rescan(folder: FolderID, eventID: UInt64?, deviceUUID: String?) async throws -> CaptureResult {
+        try await serialized { store in
+            let folder = try await store.folder(folder)
+            return try await store.run(folder, scope: .everything, rules: try Self.rules(of: folder),
+                                       trigger: .rescan, label: nil, sessionID: nil, agent: nil,
+                                       events: EventState(id: eventID, deviceUUID: deviceUUID))
         }
     }
 
     /// Brings the history of `paths` (relative to the folder, each with everything below it) up to
     /// date with the disk: copies what changed and records what is gone as deleted. Ignored paths are
     /// left alone. Returns a result without a snapshot when nothing changed.
+    /// `eventID`: the FSEvents event these paths' changes bring the folder up to, saved with the
+    /// snapshot (or on its own when nothing changed).
     public func capture(folder: FolderID, paths: [String], trigger: SnapshotTrigger = .change,
-                        label: String? = nil, sessionID: String? = nil, agent: String? = nil) async throws
-        -> CaptureResult
+                        label: String? = nil, sessionID: String? = nil, agent: String? = nil,
+                        eventID: UInt64? = nil) async throws -> CaptureResult
     {
         try await serialized { store in
             let folder = try await store.folder(folder)
             let roots = try Self.outermost(paths, caseSensitive: folder.caseSensitive)
             return try await store.run(folder, scope: .paths(roots), rules: try Self.rules(of: folder),
-                                       trigger: trigger, label: label, sessionID: sessionID, agent: agent)
+                                       trigger: trigger, label: label, sessionID: sessionID, agent: agent,
+                                       events: eventID.map { EventState(id: $0, deviceUUID: folder.deviceUUID) })
         }
     }
 
@@ -122,7 +139,7 @@ public actor SnapshotStore {
             if !Set(old.rules.map(\.source)).isSubset(of: new.rules.map(\.source)) {
                 result = try await store.run(folder, scope: .newlyIncluded(previous: old), rules: new,
                                              trigger: .baseline, label: "ignore rules changed",
-                                             sessionID: nil, agent: nil)
+                                             sessionID: nil, agent: nil, events: nil)
             }
             try await store.journal.setIgnoreRules(text, folder: folder.id)
             return result
@@ -140,8 +157,30 @@ public actor SnapshotStore {
         try IgnoreRules(folder.ignoreRules, caseSensitive: folder.caseSensitive)
     }
 
+    /// Where watching a folder has got to, saved after a capture.
+    private struct EventState {
+        var id: UInt64?
+        var deviceUUID: String?
+    }
+
     private func run(_ folder: Folder, scope: CaptureScope, rules: IgnoreRules, trigger: SnapshotTrigger,
-                     label: String?, sessionID: String?, agent: String?) async throws -> CaptureResult {
+                     label: String?, sessionID: String?, agent: String?, events: EventState?) async throws
+        -> CaptureResult
+    {
+        let result = try await copyAndRecord(folder, scope: scope, rules: rules, trigger: trigger, label: label,
+                                             sessionID: sessionID, agent: agent, eventID: events?.id)
+        // Saved with the snapshot already, unless nothing was recorded or the volume UUID changed. If
+        // the agent stops in between, the old state stays: the changes are found again, harmlessly.
+        if let events, result.snapshot == nil || events.deviceUUID != folder.deviceUUID || events.id == nil {
+            try await journal.setEventState(folder: folder.id, lastEventID: events.id, deviceUUID: events.deviceUUID)
+        }
+        return result
+    }
+
+    private func copyAndRecord(_ folder: Folder, scope: CaptureScope, rules: IgnoreRules, trigger: SnapshotTrigger,
+                               label: String?, sessionID: String?, agent: String?, eventID: UInt64?) async throws
+        -> CaptureResult
+    {
         let roots: [String]? = if case .paths(let paths) = scope { paths } else { nil }
         let current = try await journal.currentEntries(folder: folder.id, roots: roots)
         let pending = try await journal.beginSnapshot(folder: folder.id)
@@ -167,7 +206,7 @@ public actor SnapshotStore {
             }
             let snapshot = try await journal.record(SnapshotDraft(
                 uuid: pending.uuid, folderID: folder.id, trigger: trigger, label: label, sessionID: sessionID,
-                agent: agent, entries: outcome.entries))
+                agent: agent, entries: outcome.entries, lastEventID: eventID))
             return CaptureResult(snapshot: snapshot, outcome)
         } catch {
             // Best effort: if this fails too, the pending row stays and the startup check finishes it.
@@ -244,6 +283,8 @@ public struct CaptureResult: Sendable, Equatable {
     /// Items unchanged since their newest entry, not copied again.
     public var unchanged: Int
     public var deletionsRecorded: Int
+    /// Renames recorded (each a deleted entry with `movedTo` and a new one with `movedFrom`).
+    public var renames: Int
     /// iCloud dataless items: recorded with issue `dataless`, never read or downloaded.
     public var dataless: [String]
     /// Items that could not be read: recorded with issue `unreadable` where their kind is known.
@@ -264,6 +305,7 @@ public struct CaptureResult: Sendable, Equatable {
         directories = outcome.directories
         unchanged = outcome.unchanged
         deletionsRecorded = outcome.deletionsRecorded
+        renames = outcome.renames
         dataless = outcome.dataless
         unreadable = outcome.unreadable
         skippedSpecial = outcome.skippedSpecial
