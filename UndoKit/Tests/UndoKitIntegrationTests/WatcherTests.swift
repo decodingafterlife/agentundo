@@ -48,7 +48,7 @@ final class Switch: Sendable {
 
 // MARK: - Scripted events
 
-@Suite("Watcher with scripted events", .temporaryAPFSVolume(sizeMegabytes: 300))
+@Suite("Watcher with scripted events", .temporaryAPFSVolume(sizeMegabytes: 300), .exclusiveTestWork)
 struct ScriptedWatcherTests {
     private func run(hooks: StoreTestHooks = StoreTestHooks(), files: [String: String] = [:],
                      prepare: (StoreFixture) throws -> Void = { _ in },
@@ -299,7 +299,7 @@ struct ScriptedWatcherTests {
 
 // MARK: - Real FSEvents
 
-@Suite("Watcher with FSEvents", .temporaryAPFSVolume(sizeMegabytes: 300))
+@Suite("Watcher with FSEvents", .temporaryAPFSVolume(sizeMegabytes: 300), .exclusiveTestWork)
 struct FSEventsWatcherTests {
     @Test("creates, edits, deletes, renames, a folder rename and a case-only rename end up exactly as on disk")
     func everyday() async throws {
@@ -462,7 +462,7 @@ func canonicalTemporaryDirectory() -> String {
     return String(cString: resolved)
 }
 
-@Suite("Watcher resuming from FSEvents history")
+@Suite("Watcher resuming from FSEvents history", .exclusiveTestWork)
 struct FSEventsResumeTests {
     @Test("after a clean stop, changes made while stopped are replayed by FSEvents, not found by a rescan")
     func replayAfterCleanStop() async throws {
