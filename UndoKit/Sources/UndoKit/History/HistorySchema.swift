@@ -40,7 +40,7 @@ enum HistorySchema {
               device_uuid TEXT,
               case_sensitive INTEGER NOT NULL CHECK (case_sensitive IN (0, 1)),
               added_at INTEGER NOT NULL,
-              ignore_rules TEXT,
+              ignore_rules TEXT NOT NULL,
               paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
               last_event_id INTEGER
             ) STRICT;
@@ -78,7 +78,7 @@ enum HistorySchema {
               ctime_sec INTEGER, ctime_nsec INTEGER,
               link_target BLOB,
               stored_path TEXT,
-              issue TEXT CHECK (issue IN ('dataless', 'metadata_not_preserved', 'missing_copy')),
+              issue TEXT CHECK (issue IN ('dataless', 'unreadable', 'metadata_not_preserved', 'missing_copy')),
               superseded_at INTEGER,
               CHECK (kind <> 'deleted' OR (stored_path IS NULL AND moved_from IS NULL)),
               CHECK (kind = 'deleted' OR moved_to IS NULL)

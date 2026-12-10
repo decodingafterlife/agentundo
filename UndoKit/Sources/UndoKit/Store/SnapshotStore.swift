@@ -1,0 +1,274 @@
+import Darwin
+import Foundation
+
+/// Takes snapshots of watched folders: clones what changed into the store and records it in the
+/// history, following the crash-safe order (pending row, `.partial` directory, publish, record).
+/// Runs only in the agent. One operation at a time: each waits for the previous one to finish.
+public actor SnapshotStore {
+    public enum Problem: Error, Equatable, CustomStringConvertible {
+        /// Cloning failed with `EXDEV` or `ENOTSUP`. Nothing was copied in full instead.
+        case cloneUnsupported(path: String, errno: Int32)
+        case folderMissing(String)
+        case folderNotOnStoreVolume(String)
+        case unknownFolder(FolderID)
+
+        public var description: String {
+            switch self {
+            case .cloneUnsupported(let path, let code):
+                "\(path) could not be cloned (\(String(cString: strerror(code)))); AgentUndo makes clones only, never full copies"
+            case .folderMissing(let path): "the watched folder \(path) is missing"
+            case .folderNotOnStoreVolume(let path): "the watched folder \(path) is no longer on the store's volume"
+            case .unknownFolder(let id): "no watched folder with id \(id)"
+            }
+        }
+    }
+
+    public let journal: Journal
+    public let locations: EngineLocations
+    let layout: StoreLayout
+    private let hooks: StoreTestHooks
+    /// The engine's data folder and store, never walked into.
+    private let excluded: Set<FileIdentity>
+    private let storeDevice: dev_t
+    private var lastOperation: Task<Void, Never>?
+
+    private init(journal: Journal, locations: EngineLocations, hooks: StoreTestHooks,
+                 excluded: Set<FileIdentity>, storeDevice: dev_t) {
+        self.journal = journal
+        self.locations = locations
+        layout = StoreLayout(root: locations.storeRoot)
+        self.hooks = hooks
+        self.excluded = excluded
+        self.storeDevice = storeDevice
+    }
+
+    /// Creates the data folder and the store (mode 0700, excluded from Time Machine) if needed.
+    public static func open(journal: Journal, locations: EngineLocations) async throws -> SnapshotStore {
+        try await open(journal: journal, locations: locations, hooks: StoreTestHooks())
+    }
+
+    package static func open(journal: Journal, locations: EngineLocations, hooks: StoreTestHooks) async throws
+        -> SnapshotStore
+    {
+        let layout = StoreLayout(root: locations.storeRoot)
+        let dataRoot = locations.root.path
+        let (excluded, device) = try await StoreFiles.perform { () throws -> (Set<FileIdentity>, dev_t) in
+            if mkdir(dataRoot, 0o700) != 0 && errno != EEXIST {
+                throw StoreFiles.Problem.system("mkdir", path: dataRoot, errno: errno)
+            }
+            try StoreFiles.prepareRootBlocking(layout)
+            let store = try WatchCheck.identity(of: layout.root)
+            return ([try WatchCheck.identity(of: dataRoot), store], store.device)
+        }
+        return SnapshotStore(journal: journal, locations: locations, hooks: hooks, excluded: excluded,
+                             storeDevice: device)
+    }
+
+    // MARK: Operations
+
+    /// Starts watching `path`: checks it can be watched (`WatchRefusal`), records the folder with the
+    /// default ignore rules, and takes its baseline snapshot.
+    public func watch(_ path: String) async throws -> (folder: Folder, baseline: CaptureResult) {
+        let layout = layout
+        let dataRoot = locations.root.path
+        let target = try await StoreFiles.perform {
+            try WatchCheck.checkBlocking(path, storeRoot: layout.root, dataRoot: dataRoot)
+        }
+        let newKey = try PathKey.key(for: String(target.path.dropFirst()), caseSensitive: target.caseSensitive)
+        for folder in try await journal.folders()
+        where try PathKey.key(for: String(folder.path.dropFirst()), caseSensitive: target.caseSensitive) == newKey {
+            throw WatchRefusal.alreadyWatched(target.path)
+        }
+        let folder = try await journal.addFolder(path: target.path, caseSensitive: target.caseSensitive,
+                                                 deviceUUID: target.deviceUUID)
+        return (folder, try await baseline(folder: folder.id))
+    }
+
+    /// Copies everything in the folder that the history does not already describe, and records
+    /// what is gone as deleted.
+    public func baseline(folder: FolderID) async throws -> CaptureResult {
+        try await serialized { store in
+            let folder = try await store.folder(folder)
+            return try await store.run(folder, scope: .everything, rules: try Self.rules(of: folder),
+                                       trigger: .baseline, label: nil, sessionID: nil, agent: nil)
+        }
+    }
+
+    /// Brings the history of `paths` (relative to the folder, each with everything below it) up to
+    /// date with the disk: copies what changed and records what is gone as deleted. Ignored paths are
+    /// left alone. Returns a result without a snapshot when nothing changed.
+    public func capture(folder: FolderID, paths: [String], trigger: SnapshotTrigger = .change,
+                        label: String? = nil, sessionID: String? = nil, agent: String? = nil) async throws
+        -> CaptureResult
+    {
+        try await serialized { store in
+            let folder = try await store.folder(folder)
+            let roots = try Self.outermost(paths, caseSensitive: folder.caseSensitive)
+            return try await store.run(folder, scope: .paths(roots), rules: try Self.rules(of: folder),
+                                       trigger: trigger, label: label, sessionID: sessionID, agent: agent)
+        }
+    }
+
+    /// Replaces the folder's ignore rules. Paths the old rules ignored and the new ones include are
+    /// copied in a baseline snapshot first; paths that become ignored keep their history, and nothing
+    /// is recorded as deleted.
+    public func setIgnoreRules(_ text: String, folder: FolderID) async throws -> CaptureResult? {
+        try await serialized { store in
+            let folder = try await store.folder(folder)
+            let old = try Self.rules(of: folder)
+            let new = try IgnoreRules(text, caseSensitive: folder.caseSensitive)
+            var result: CaptureResult?
+            // Only removing a rule can include a path that was ignored.
+            if !Set(old.rules.map(\.source)).isSubset(of: new.rules.map(\.source)) {
+                result = try await store.run(folder, scope: .newlyIncluded(previous: old), rules: new,
+                                             trigger: .baseline, label: "ignore rules changed",
+                                             sessionID: nil, agent: nil)
+            }
+            try await store.journal.setIgnoreRules(text, folder: folder.id)
+            return result
+        }
+    }
+
+    // MARK: Running a capture
+
+    private func folder(_ id: FolderID) async throws -> Folder {
+        guard let folder = try await journal.folder(id) else { throw Problem.unknownFolder(id) }
+        return folder
+    }
+
+    private static func rules(of folder: Folder) throws -> IgnoreRules {
+        try IgnoreRules(folder.ignoreRules, caseSensitive: folder.caseSensitive)
+    }
+
+    private func run(_ folder: Folder, scope: CaptureScope, rules: IgnoreRules, trigger: SnapshotTrigger,
+                     label: String?, sessionID: String?, agent: String?) async throws -> CaptureResult {
+        let roots: [String]? = if case .paths(let paths) = scope { paths } else { nil }
+        let current = try await journal.currentEntries(folder: folder.id, roots: roots)
+        let pending = try await journal.beginSnapshot(folder: folder.id)
+        do {
+            let partial = try await StoreFiles.makePartialDirectory(pending, in: layout)
+            let job = CopyJob(folderPath: folder.path, device: storeDevice, rules: rules, scope: scope,
+                              current: current, excluded: excluded, partialDirectory: partial,
+                              storedPrefix: StoreLayout.snapshotRelative(pending), hooks: hooks, cancel: CancelFlag())
+            let outcome = try await withTaskCancellationHandler {
+                try await StoreFiles.perform { try Copier.runBlocking(job) }
+            } onCancel: {
+                job.cancel.set()
+            }
+            guard !outcome.entries.isEmpty else {
+                try await discard(pending)
+                return CaptureResult(snapshot: nil, outcome)
+            }
+            let layout = layout
+            let afterPublish = hooks.afterPublish
+            try await StoreFiles.perform {
+                try StoreFiles.publishBlocking(pending, in: layout)
+                afterPublish?()
+            }
+            let snapshot = try await journal.record(SnapshotDraft(
+                uuid: pending.uuid, folderID: folder.id, trigger: trigger, label: label, sessionID: sessionID,
+                agent: agent, entries: outcome.entries))
+            return CaptureResult(snapshot: snapshot, outcome)
+        } catch {
+            // Best effort: if this fails too, the pending row stays and the startup check finishes it.
+            try? await discard(pending)
+            throw error
+        }
+    }
+
+    /// Removes an unrecorded snapshot's directories and its pending row. A recorded snapshot is never
+    /// touched.
+    private func discard(_ pending: PendingSnapshot) async throws {
+        guard try await !journal.isRecorded(pending) else { return }
+        let layout = layout
+        try await StoreFiles.perform {
+            try StoreFiles.removeTreeBlocking(StoreLayout.partialRelative(pending), in: layout)
+            try StoreFiles.removeTreeBlocking(StoreLayout.snapshotRelative(pending), in: layout)
+        }
+        try await journal.cancelSnapshot(pending)
+    }
+
+    /// Runs operations one after another: a capture reads the history, copies, then records, and
+    /// another one in between would compare against a history about to change.
+    private func serialized<T: Sendable>(_ operation: @escaping @Sendable (SnapshotStore) async throws -> T)
+        async throws -> T
+    {
+        let previous = lastOperation
+        let task = Task {
+            await previous?.value
+            try Task.checkCancellation()
+            return try await operation(self)
+        }
+        lastOperation = Task { _ = try? await task.value }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    /// Valid relative paths, without duplicates and without paths below another one in the list
+    /// (a path is captured with everything below it).
+    static func outermost(_ paths: [String], caseSensitive: Bool) throws -> [String] {
+        var byKey: [String: String] = [:]
+        for path in paths {
+            do {
+                byKey[try PathKey.key(for: path, caseSensitive: caseSensitive)] = path
+            } catch let problem as PathKey.Problem {
+                throw Journal.Problem.invalidPath(path, problem)
+            }
+        }
+        let keys = Set(byKey.keys)
+        return byKey.filter { key, _ in
+            var prefix = ""
+            for component in key.split(separator: "/").dropLast() {
+                prefix = prefix.isEmpty ? String(component) : prefix + "/" + component
+                if keys.contains(prefix) { return false }
+            }
+            return true
+        }
+        .sorted { $0.key.utf8.lexicographicallyPrecedes($1.key.utf8) }
+        .map(\.value)
+    }
+}
+
+/// What a capture did. `snapshot` is nil when nothing had changed (nothing was recorded).
+public struct CaptureResult: Sendable, Equatable {
+    public var snapshot: Snapshot?
+    /// Entries recorded, deletions included.
+    public var entries: Int
+    /// Files and symlinks cloned.
+    public var copied: Int
+    /// Directory copies made.
+    public var directories: Int
+    /// Items unchanged since their newest entry, not copied again.
+    public var unchanged: Int
+    public var deletionsRecorded: Int
+    /// iCloud dataless items: recorded with issue `dataless`, never read or downloaded.
+    public var dataless: [String]
+    /// Items that could not be read: recorded with issue `unreadable` where their kind is known.
+    public var unreadable: [String]
+    /// FIFOs, sockets and devices: not copied.
+    public var skippedSpecial: [String]
+    /// Other volumes mounted inside the folder: not walked into.
+    public var nestedMounts: [String]
+    /// The engine's own data, if it is inside the folder after all: never walked into.
+    public var skippedEngineData: [String]
+    /// Items copied without some of their metadata: recorded with issue `metadata_not_preserved`.
+    public var metadataNotPreserved: [String]
+
+    init(snapshot: Snapshot?, _ outcome: CopyOutcome) {
+        self.snapshot = snapshot
+        entries = snapshot == nil ? 0 : outcome.entries.count
+        copied = outcome.copied
+        directories = outcome.directories
+        unchanged = outcome.unchanged
+        deletionsRecorded = outcome.deletionsRecorded
+        dataless = outcome.dataless
+        unreadable = outcome.unreadable
+        skippedSpecial = outcome.skippedSpecial
+        nestedMounts = outcome.nestedMounts
+        skippedEngineData = outcome.skippedEngineData
+        metadataNotPreserved = outcome.metadataNotPreserved
+    }
+}

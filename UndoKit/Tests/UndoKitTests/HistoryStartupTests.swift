@@ -305,20 +305,29 @@ struct StoreFileRemovalTests {
         try manager.createDirectory(at: outside, withIntermediateDirectories: false)
         try Data("keep".utf8).write(to: outside.appendingPathComponent("precious.txt"))
 
-        let tree = temp.root.appendingPathComponent("tree", isDirectory: true)
+        // An interrupted snapshot's directory in the store, holding links to the outside.
+        let layout = temp.layout
+        let tree = temp.locations.storeRoot.appendingPathComponent("F/S.partial", isDirectory: true)
         try manager.createDirectory(at: tree.appendingPathComponent("a/b"), withIntermediateDirectories: true)
         try Data("x".utf8).write(to: tree.appendingPathComponent("a/b/file.txt"))
         try Data("y".utf8).write(to: tree.appendingPathComponent("top.txt"))
         #expect(symlink(outside.path, tree.appendingPathComponent("a/link-to-dir").path) == 0)
         #expect(symlink(outside.path + "/precious.txt", tree.appendingPathComponent("link-to-file").path) == 0)
 
-        try StoreFiles.removeTreeBlocking(tree.path)
+        try StoreFiles.removeTreeBlocking("F/S.partial", in: layout)
         #expect(!manager.fileExists(atPath: tree.path))
         #expect(try Data(contentsOf: outside.appendingPathComponent("precious.txt")) == Data("keep".utf8))
         // Gone already: fine. A file where a directory is expected: refused.
-        try StoreFiles.removeTreeBlocking(tree.path)
-        #expect(throws: StoreFiles.Problem.notADirectory(outside.path + "/precious.txt")) {
-            try StoreFiles.removeTreeBlocking(outside.path + "/precious.txt")
+        try StoreFiles.removeTreeBlocking("F/S.partial", in: layout)
+        try Data("z".utf8).write(to: temp.locations.storeRoot.appendingPathComponent("F/file"))
+        #expect(throws: StoreFiles.Problem.notADirectory(layout.path(of: "F/file"))) {
+            try StoreFiles.removeTreeBlocking("F/file", in: layout)
         }
+        // A symlink in place of a directory above the tree is never followed.
+        #expect(symlink(outside.path, temp.locations.storeRoot.appendingPathComponent("G").path) == 0)
+        #expect(throws: StoreFiles.Problem.notADirectory(layout.path(of: "G"))) {
+            try StoreFiles.removeTreeBlocking("G/precious.txt", in: layout)
+        }
+        #expect(try Data(contentsOf: outside.appendingPathComponent("precious.txt")) == Data("keep".utf8))
     }
 }

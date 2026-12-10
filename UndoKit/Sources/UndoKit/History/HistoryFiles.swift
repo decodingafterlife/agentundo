@@ -12,6 +12,7 @@ public enum FolderList {
         public var caseSensitive: Bool
         /// Nanoseconds since 1970, as in the database.
         public var addedAt: Int64
+        public var ignoreRules: String
     }
 
     static func write(_ entries: [Entry], to url: URL) throws {

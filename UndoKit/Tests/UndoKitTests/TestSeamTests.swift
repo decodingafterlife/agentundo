@@ -10,7 +10,7 @@ struct EngineLocationsTests {
     func layout() {
         let root = URL(fileURLWithPath: "/Volumes/UndoTest/AgentUndo", isDirectory: true)
         let locations = EngineLocations(root: root)
-        #expect(locations.storeRoot.path == "/Volumes/UndoTest/AgentUndo/store")
+        #expect(locations.storeRoot.path == "/Volumes/UndoTest/AgentUndo/store.noindex")
         #expect(locations.databaseURL.path == "/Volumes/UndoTest/AgentUndo/history.sqlite")
         #expect(locations.spoolDirectory.path == "/Volumes/UndoTest/AgentUndo")
     }

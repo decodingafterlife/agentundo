@@ -17,3 +17,10 @@
   startup check removes only what the history lists as in progress; unknown data in the store is
   kept and reported with its size. A history written by a newer version is left untouched; a damaged
   one is set aside and replaced from a daily backup.
+- Snapshot store and ignore rules: watching a folder copies it as APFS clones (never full copies)
+  with its permissions, dates, extended attributes, ACLs, flags and symlinks; later captures copy
+  only what changed and record what was deleted. Folders on another volume or file system, or
+  containing or inside AgentUndo's own data, are refused. iCloud placeholders are flagged and never
+  downloaded; unreadable items are flagged. Ignore rules follow a `.gitignore` subset per folder,
+  starting from defaults for dependency and cache folders. The store is kept out of Spotlight and
+  Time Machine, and locked copies are removed without touching what their symlinks point to.

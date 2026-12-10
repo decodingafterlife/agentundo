@@ -213,9 +213,12 @@ public actor Journal {
     // MARK: - Folders
 
     /// Records a newly watched folder. `caseSensitive` describes the folder's volume
-    /// (`PathKey.volumeIsCaseSensitive`).
-    public func addFolder(path: String, caseSensitive: Bool, deviceUUID: String? = nil) async throws -> Folder {
+    /// (`PathKey.volumeIsCaseSensitive`). `ignoreRules` must parse (`IgnoreRules`); every folder
+    /// starts with its own copy of the defaults.
+    public func addFolder(path: String, caseSensitive: Bool, deviceUUID: String? = nil,
+                          ignoreRules: String = IgnoreRules.defaultText) async throws -> Folder {
         guard path.hasPrefix("/"), path.count > 1 else { throw Problem.notAbsolute(path) }
+        _ = try IgnoreRules(ignoreRules, caseSensitive: caseSensitive)
         let relative = String(path.dropFirst())
         let rootKey: String
         do { rootKey = try PathKey.key(for: relative, caseSensitive: caseSensitive) } catch let problem as PathKey.Problem {
@@ -226,9 +229,9 @@ public actor Journal {
         let foldersList = foldersList
         return try await pool.write { db in
             try db.execute(sql: """
-                INSERT INTO folders (uuid, path, root_key, device_uuid, case_sensitive, added_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """, arguments: [uuid, path, rootKey, deviceUUID, caseSensitive, addedAt])
+                INSERT INTO folders (uuid, path, root_key, device_uuid, case_sensitive, added_at, ignore_rules)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, arguments: [uuid, path, rootKey, deviceUUID, caseSensitive, addedAt, ignoreRules])
             let folder = try Folder.fetchOne(db, sql: "SELECT * FROM folders WHERE id = ?",
                                              arguments: [db.lastInsertedRowID])!
             // Written inside the transaction: if the list cannot be written, the folder is not added.
@@ -237,11 +240,30 @@ public actor Journal {
         }
     }
 
+    /// Replaces a folder's ignore rules (which must parse) and rewrites the folder list.
+    public func setIgnoreRules(_ text: String, folder: FolderID) async throws {
+        let foldersList = foldersList
+        try await pool.write { db in
+            guard let caseSensitive = try Bool.fetchOne(db, sql: "SELECT case_sensitive FROM folders WHERE id = ?",
+                                                        arguments: [folder]) else {
+                throw Problem.unknownFolder(folder)
+            }
+            _ = try IgnoreRules(text, caseSensitive: caseSensitive)
+            try db.execute(sql: "UPDATE folders SET ignore_rules = ? WHERE id = ?", arguments: [text, folder])
+            if let foldersList { try FolderList.write(try Self.folderListEntries(db), to: foldersList) }
+        }
+    }
+
+    /// Every watched folder, in the order they were added.
+    public func folders() async throws -> [Folder] {
+        try await pool.read { try Folder.fetchAll($0, sql: "SELECT * FROM folders ORDER BY id") }
+    }
+
     static func folderListEntries(_ db: Database) throws -> [FolderList.Entry] {
         try Row.fetchAll(db, sql: "SELECT * FROM folders ORDER BY id").map { row in
             FolderList.Entry(uuid: row["uuid"], path: row["path"], rootKey: row["root_key"],
                              deviceUUID: row["device_uuid"], caseSensitive: row["case_sensitive"],
-                             addedAt: row["added_at"])
+                             addedAt: row["added_at"], ignoreRules: row["ignore_rules"])
         }
     }
 
@@ -252,10 +274,11 @@ public actor Journal {
             var added = 0
             for entry in entries {
                 try db.execute(sql: """
-                    INSERT OR IGNORE INTO folders (uuid, path, root_key, device_uuid, case_sensitive, added_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT OR IGNORE INTO folders (uuid, path, root_key, device_uuid, case_sensitive, added_at,
+                                                   ignore_rules)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     """, arguments: [entry.uuid, entry.path, entry.rootKey, entry.deviceUUID,
-                                     entry.caseSensitive, entry.addedAt])
+                                     entry.caseSensitive, entry.addedAt, entry.ignoreRules])
                 added += db.changesCount
             }
             return added
@@ -285,6 +308,24 @@ public actor Journal {
             try db.execute(sql: "INSERT INTO pending_snapshots (uuid, folder_id, started_at) VALUES (?, ?, ?)",
                            arguments: [uuid, folder, startedAt])
             return PendingSnapshot(uuid: uuid, folderID: folder, folderUUID: folderUUID)
+        }
+    }
+
+    /// Drops a snapshot begun with `beginSnapshot` that will not be recorded. Call only after its
+    /// directories are removed from the store; if this is never called, the startup check removes them.
+    public func cancelSnapshot(_ pending: PendingSnapshot) async throws {
+        try await pool.write { db in
+            try db.execute(sql: """
+                DELETE FROM pending_snapshots WHERE uuid = ?
+                  AND NOT EXISTS (SELECT 1 FROM snapshots WHERE uuid = ?)
+                """, arguments: [pending.uuid, pending.uuid])
+        }
+    }
+
+    /// Whether the snapshot with this uuid was recorded.
+    func isRecorded(_ pending: PendingSnapshot) async throws -> Bool {
+        try await pool.read {
+            try Bool.fetchOne($0, sql: "SELECT EXISTS (SELECT 1 FROM snapshots WHERE uuid = ?)", arguments: [pending.uuid]) ?? false
         }
     }
 
@@ -420,6 +461,32 @@ public actor Journal {
             let range = try directory.map { PathKey.descendantRange(ofDirectoryKey: try Self.key($0, folder: folder, db)) }
             let query = HistoryQuery.tree(folder: folder, snapshot: snapshot, range: range)
             return try Entry.fetchAll(db, sql: query.sql, arguments: query.arguments)
+        }
+    }
+
+    /// The newest entry of each path at and below each of `roots` (relative paths; nil means the whole
+    /// folder), including paths whose newest entry is `deleted`, keyed by path key. What the history
+    /// says is there now, for comparing with the disk.
+    func currentEntries(folder: FolderID, roots: [String]?) async throws -> [String: Entry] {
+        try await pool.read { db in
+            var result: [String: Entry] = [:]
+            func add(_ entries: [Entry]) { for entry in entries { result[entry.pathKey] = entry } }
+            guard let roots else {
+                add(try Entry.fetchAll(db, sql: """
+                    SELECT *, max(snapshot_id) FROM entries WHERE folder_id = ? GROUP BY path_key
+                    """, arguments: [folder]))
+                return result
+            }
+            for root in roots {
+                let key = try Self.key(root, folder: folder, db)
+                let range = PathKey.descendantRange(ofDirectoryKey: key)
+                add(try Entry.fetchAll(db, sql: """
+                    SELECT *, max(snapshot_id) FROM entries
+                    WHERE folder_id = ? AND (path_key = ? OR (path_key >= ? AND path_key < ?))
+                    GROUP BY path_key
+                    """, arguments: [folder, key, range.lower, range.upper]))
+            }
+            return result
         }
     }
 

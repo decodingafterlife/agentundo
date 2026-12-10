@@ -129,3 +129,21 @@ jobs:
           plutil -lint "$plist"
           test "$(/usr/libexec/PlistBuddy -c 'Print :RunAtLoad' "$plist")" = true
           test "$(/usr/libexec/PlistBuddy -c 'Print :KeepAlive' "$plist")" = true
+
+      # UndoKit's test-only targets (the SIGKILL test helper, the test support module) must never be
+      # embedded in or linked into what ships. Debug binaries keep their symbols, so nm sees any
+      # module that was linked in; the UndoKit check shows the symbol listing is not empty.
+      - name: Check that no test-only code ships
+        run: |
+          app=build/DerivedData/Build/Products/Debug/AgentUndo.app
+          if find "$app" -iname '*KillTestHelper*' -o -iname '*TestSupport*' | grep .; then
+            echo "::error::test-only files in the app bundle"
+            exit 1
+          fi
+          for binary in "$app/Contents/MacOS/AgentUndo" "$app/Contents/MacOS/AgentUndoAgent" "$app/Contents/Helpers/agentundo"; do
+            if nm -a "$binary" | grep -E 'UndoKillTestHelper|UndoTestSupport'; then
+              echo "::error::$binary links test-only code"
+              exit 1
+            fi
+          done
+          nm -a "$app/Contents/MacOS/AgentUndoAgent" | grep -q UndoKit

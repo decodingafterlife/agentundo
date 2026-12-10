@@ -22,6 +22,8 @@ public enum EntryKind: String, Sendable, Codable, CaseIterable {
 public enum EntryIssue: String, Sendable, Codable, CaseIterable {
     /// An iCloud dataless file: never read or copied.
     case dataless
+    /// The file or folder could not be read (permissions), so it has no copy.
+    case unreadable
     case metadataNotPreserved = "metadata_not_preserved"
     /// The entry's copy is missing from the store (found by the startup check).
     case missingCopy = "missing_copy"
@@ -82,6 +84,8 @@ public struct Folder: Sendable, Equatable {
     public var caseSensitive: Bool
     public var deviceUUID: String?
     public var addedAt: Date
+    /// The folder's ignore rules (`IgnoreRules` syntax), seeded from the defaults when it was added.
+    public var ignoreRules: String
 }
 
 public struct Snapshot: Sendable, Equatable {
@@ -213,6 +217,7 @@ extension Folder: FetchableRecord {
         caseSensitive = row["case_sensitive"]
         deviceUUID = row["device_uuid"]
         addedAt = DatabaseTime.date(row["added_at"])
+        ignoreRules = row["ignore_rules"]
     }
 }
 

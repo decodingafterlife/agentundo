@@ -4,7 +4,10 @@ import UndoIPC
 /// Where the engine keeps its data. Always passed in, never hard-coded, so tests can put everything
 /// on a temporary APFS volume (clones only work within one volume).
 public struct EngineLocations: Sendable, Equatable {
-    /// Root of the clone store: `<root>/store/<folder uuid>/<snapshot uuid>/<relative path>`.
+    /// The engine's data folder, holding everything below. Never watched, never walked into.
+    public let root: URL
+    /// Root of the clone store: `<root>/store.noindex/<folder uuid>/<snapshot uuid>/<relative path>`.
+    /// The `.noindex` extension keeps Spotlight out of it; it is also excluded from Time Machine.
     public let storeRoot: URL
     /// History database (GRDB, WAL mode).
     public let databaseURL: URL
@@ -18,7 +21,8 @@ public struct EngineLocations: Sendable, Equatable {
 
     /// All locations under one directory, laid out as in production.
     public init(root: URL) {
-        storeRoot = root.appendingPathComponent("store", isDirectory: true)
+        self.root = root
+        storeRoot = root.appendingPathComponent("store.noindex", isDirectory: true)
         databaseURL = root.appendingPathComponent("history.sqlite", isDirectory: false)
         backupsDirectory = root.appendingPathComponent("backups", isDirectory: true)
         foldersListURL = root.appendingPathComponent("folders.plist", isDirectory: false)

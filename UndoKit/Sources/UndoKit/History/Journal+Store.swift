@@ -65,9 +65,9 @@ extension Journal {
         try await StoreFiles.perform {
             for (snapshot, committed) in pending
             where StoreLayout.isOurUUID(snapshot.uuid) && StoreLayout.isOurUUID(snapshot.folderUUID) {
-                try StoreFiles.removeTreeBlocking(layout.partialDirectory(snapshot))
+                try StoreFiles.removeTreeBlocking(StoreLayout.partialRelative(snapshot), in: layout)
                 // A recorded snapshot's directory is never removed, whatever the table says.
-                if !committed { try StoreFiles.removeTreeBlocking(layout.snapshotDirectory(snapshot)) }
+                if !committed { try StoreFiles.removeTreeBlocking(StoreLayout.snapshotRelative(snapshot), in: layout) }
             }
         }
         try await pool.write { db in
@@ -82,28 +82,45 @@ extension Journal {
     /// A copy that an entry refers to again is kept, and so is a non-empty directory. Called by the
     /// startup check and by the cleanup job after `prune`.
     public func completePendingDeletions(_ layout: StoreLayout) async throws -> (deleted: Int, kept: [String]) {
-        let rows = try await pool.read { db in
-            try Row.fetchAll(db, sql: """
+        let (rows, keep) = try await pool.read { db -> ([(path: String, referenced: Bool)], Set<String>) in
+            let rows = try Row.fetchAll(db, sql: """
                 SELECT stored_path, EXISTS (SELECT 1 FROM entries e WHERE e.stored_path = p.stored_path) AS referenced
-                FROM pending_deletions p ORDER BY stored_path
+                FROM pending_deletions p
                 """).map { (path: $0["stored_path"] as String, referenced: $0["referenced"] as Bool) }
+            // Directories above the copies that are themselves copies an entry refers to (a folder's
+            // entry and its files' entries live in one snapshot directory): never removed as "empty".
+            var ancestors = Set<String>()
+            for row in rows {
+                let components = row.path.split(separator: "/")
+                for end in stride(from: components.count - 1, through: 3, by: -1) {
+                    ancestors.insert(components[0..<end].joined(separator: "/"))
+                }
+            }
+            let referenced = try db.cachedStatement(sql: HistoryQuery.storedPathReferenced("").sql)
+            let keep = try Set(ancestors.filter { try Bool.fetchOne(referenced, arguments: [$0]) == true })
+            return (rows, keep)
         }
         guard !rows.isEmpty else { return (0, []) }
+        // Deepest first, so a queued directory copy is emptied before it is removed.
+        let ordered = rows.sorted {
+            let (a, b) = ($0.path.split(separator: "/").count, $1.path.split(separator: "/").count)
+            return a != b ? a > b : $0.path < $1.path
+        }
         let (deleted, kept) = try await StoreFiles.perform { () throws -> (Int, [String]) in
             var deleted = 0
             var kept: [String] = []
-            for row in rows {
+            for row in ordered {
                 guard !row.referenced, (try? PathKey.components(of: row.path)) != nil else {
                     kept.append(row.path)
                     continue
                 }
-                switch try StoreFiles.removeCopyBlocking(row.path, in: layout) {
+                switch try StoreFiles.removeCopyBlocking(row.path, in: layout, keep: keep) {
                 case .removed: deleted += 1
                 case .alreadyGone: break
                 case .keptNonEmptyDirectory: kept.append(row.path)
                 }
             }
-            return (deleted, kept)
+            return (deleted, kept.sorted())
         }
         try await finishDeletions(rows.map(\.path))
         return (deleted, kept)
