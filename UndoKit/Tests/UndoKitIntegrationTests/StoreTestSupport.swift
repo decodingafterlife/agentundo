@@ -189,16 +189,49 @@ func setDates(_ path: String, modified: timespec, created: timespec) throws {
 
 /// Bytes of a file not shared with any other file (APFS `ATTR_CMNEXT_PRIVATESIZE`): about zero for
 /// a fresh clone.
+/// The physical position on the device of byte `offset` of a file (`F_LOG2PHYS_EXT`). A clone and
+/// its original share their blocks, so the same offset maps to the same position in both until one
+/// of them is written; a separate copy of the data has its own blocks.
+func physicalOffset(_ path: String, at offset: off_t) throws -> off_t {
+    let fd = open(path, O_RDONLY | O_NOFOLLOW)
+    guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    defer { close(fd) }
+    // Data not yet written out has no blocks to map (EINVAL); writing it out first changes nothing
+    // about which blocks it shares.
+    guard fsync(fd) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    var mapping = log2phys(l2p_flags: 0, l2p_contigbytes: 1, l2p_devoffset: offset)
+    guard fcntl(fd, F_LOG2PHYS_EXT, &mapping) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    return mapping.l2p_devoffset
+}
+
+/// Offsets (first, middle and last megabyte) where `copy` does not use the same blocks as
+/// `original`, as "offset: original -> copy". Empty means the copy is a clone sharing them.
+func unsharedBlocks(_ copy: String, of original: String) throws -> [String] {
+    let size = try lstatOf(original).st_size
+    let megabyte: off_t = 1024 * 1024
+    return try [0, size / 2, max(0, size - megabyte)].compactMap { offset in
+        let (a, b) = (try physicalOffset(original, at: offset), try physicalOffset(copy, at: offset))
+        return a == b ? nil : "\(offset): \(a) -> \(b)"
+    }
+}
+
+/// Bytes of `path` not shared with any other file (`ATTR_CMNEXT_PRIVATESIZE`): about zero for a clone.
 func privateSize(_ path: String) throws -> Int64 {
     var request = attrlist()
     request.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
     request.forkattr = attrgroup_t(ATTR_CMNEXT_PRIVATESIZE)
-    var buffer = (UInt32(0), Int64(0))
-    guard getattrlist(path, &request, &buffer, MemoryLayout.size(ofValue: buffer),
+    // The reply is packed: a UInt32 length, then the Int64 size at offset 4. It must be read from
+    // raw bytes: a (UInt32, Int64) tuple puts that offset in padding, which Swift does not keep when
+    // it writes the buffer back, so the size read from it was garbage.
+    var buffer = [UInt8](repeating: 0, count: 12)
+    guard getattrlist(path, &request, &buffer, buffer.count,
                       UInt32(FSOPT_ATTR_CMN_EXTENDED | FSOPT_NOFOLLOW)) == 0 else {
         throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }
-    return withUnsafeBytes(of: buffer) { $0.loadUnaligned(fromByteOffset: 4, as: Int64.self) }
+    return buffer.withUnsafeBytes { bytes in
+        precondition(bytes.loadUnaligned(as: UInt32.self) >= 12, "short getattrlist reply")
+        return bytes.loadUnaligned(fromByteOffset: 4, as: Int64.self)
+    }
 }
 
 func freeBytes(_ path: String) throws -> Int64 {

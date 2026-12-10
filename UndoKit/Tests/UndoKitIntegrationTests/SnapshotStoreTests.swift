@@ -108,7 +108,10 @@ struct SnapshotStoreTests {
             let entry = try await fixture.entry(folder.id, result, "big.bin")
             let copy = try fixture.copyPath(entry)
             #expect(before - after < 5 * 1024 * 1024, "baseline used \(before - after) bytes")
-            #expect(try privateSize(copy) < 1024 * 1024)
+            let unshared = try unsharedBlocks(copy, of: big)
+            #expect(unshared.isEmpty, "the copy does not share the original's blocks at \(unshared)")
+            let privateBytes = try privateSize(copy)
+            #expect(privateBytes < 1024 * 1024, "the copy has \(privateBytes) private bytes")
 
             let (copyHash, editedHash) = try await offPool {
                 let handle = try #require(FileHandle(forUpdatingAtPath: big))
@@ -417,7 +420,10 @@ struct SnapshotStoreTests {
             let copy = try fixture.copyPath(entry)
             let (copyHash, bigHash) = try await offPool { (try hashOf(copy), try hashOf(big)) }
             #expect(copyHash == bigHash)
-            #expect(try privateSize(copy) < 1024 * 1024)
+            let unshared = try unsharedBlocks(copy, of: big)
+            #expect(unshared.isEmpty, "the copy does not share the original's blocks at \(unshared)")
+            let privateBytes = try privateSize(copy)
+            #expect(privateBytes < 1024 * 1024, "the copy has \(privateBytes) private bytes")
             #expect(FileTime(try lstatOf(copy).st_birthtimespec) == FileTime(try lstatOf(big).st_birthtimespec))
             #expect(FileTime(try lstatOf(copy).st_mtimespec) == FileTime(try lstatOf(big).st_mtimespec))
         }
