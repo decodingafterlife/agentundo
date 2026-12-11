@@ -7,6 +7,11 @@
 //   heartbeat         start a run, write a heartbeat, stop (no folder is watched)
 //   capture:<prefix>  watch the folder with FSEvents and print "WATCHING"; stop just before
 //                     capturing a batch that holds a path starting with <prefix>
+//   restore:<snapshot id>:<stop>
+//                     restore the (already watched) folder to the snapshot, every deletion allowed,
+//                     and stop at <stop>: before-snapshot (once the current state is saved),
+//                     step-<k> (after the k-th change to the folder), before-record (after every
+//                     change, before the result is recorded)
 // Prints "STOPPED" (and flushes) when it reaches the point; "DONE" if it never did.
 import Darwin
 import Foundation
@@ -37,6 +42,19 @@ if point.hasPrefix("copies:"), let count = Int(point.dropFirst("copies:".count))
     try await journal.beginRun()
     try await journal.heartbeat()
     stopHere()
+} else if point.hasPrefix("restore:") {
+    let parts = point.split(separator: ":")
+    let stop = parts.count == 3 ? String(parts[2]) : ""
+    if stop == "before-snapshot" {
+        hooks.afterBeforeSnapshot = { stopHere() }
+    } else if stop == "before-record" {
+        hooks.beforeRestoreRecord = { stopHere() }
+    } else if stop.hasPrefix("step-"), let count = Int(stop.dropFirst("step-".count)) {
+        hooks.afterRestoreStep = { steps in if steps == count { stopHere() } }
+    } else {
+        FileHandle.standardError.write(Data("unknown restore stop \(stop)\n".utf8))
+        exit(64)
+    }
 } else if point.hasPrefix("capture:") {
     let prefix = String(point.dropFirst("capture:".count))
     watcherHooks.beforeCapture = { paths in if paths.contains(where: { $0.hasPrefix(prefix) }) { stopHere() } }
@@ -55,6 +73,15 @@ if point.hasPrefix("capture:") {
     _ = try await watcher.watch(arguments[2])
     FileHandle.standardOutput.write(Data("WATCHING\n".utf8))
     while true { try await Task.sleep(for: .seconds(3_600)) }
+}
+if point.hasPrefix("restore:") {
+    guard let snapshot = Int64(point.split(separator: ":")[1]),
+          let folder = try await startup.journal.folders().first else { exit(65) }
+    let plan = try await store.planRestore(folder: folder.id, scope: .folder, at: .snapshot(snapshot), tier: .pro)
+    _ = try await store.restore(plan, confirmation: RestoreConfirmation(
+        planHash: plan.hash, allowDeletes: true, unlockLocked: false, initiator: .cliNoTerminal), tier: .pro)
+    FileHandle.standardOutput.write(Data("DONE\n".utf8))
+    exit(0)
 }
 _ = try await store.watch(arguments[2])
 FileHandle.standardOutput.write(Data("DONE\n".utf8))

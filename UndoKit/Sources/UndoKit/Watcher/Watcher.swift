@@ -1,5 +1,8 @@
 import Darwin
 import Foundation
+import os
+
+private let watcherRestoreLog = Logger(subsystem: "io.github.decodingafterlife.undokit", category: "watcher")
 
 /// Hooks for tests only: stop at chosen points.
 package struct WatcherTestHooks: Sendable {
@@ -132,6 +135,32 @@ public actor Watcher {
         guard watches[id] != nil else { return }
         if watches[id]?.batch.isEmpty == false { await startCapture(id)?.value }
         if case .failing(let reason) = watches[id]?.status.state { throw WatchFailure(reason: reason) }
+    }
+
+    /// Plans a restore (see `SnapshotStore.planRestore`), after recording the changes already made:
+    /// that can record a snapshot, as the watcher would anyway, but nothing on disk changes and no
+    /// restore is recorded. If recording them fails, the plan is still made from the disk.
+    public func planRestore(folder id: FolderID, scope: RestoreScope, at point: RestorePoint,
+                            tier: LicenseTier) async throws -> RestorePlan {
+        await flushBeforeRestore(id)
+        return try await store.planRestore(folder: id, scope: scope, at: point, tier: tier)
+    }
+
+    /// Runs a confirmed restore (see `SnapshotStore.restore`), after recording the changes already
+    /// made, so they get their own snapshot before the "before restore" one.
+    public func restore(_ plan: RestorePlan, confirmation: RestoreConfirmation, tier: LicenseTier) async throws
+        -> RestoreReport
+    {
+        await flushBeforeRestore(plan.folderID)
+        return try await store.restore(plan, confirmation: confirmation, tier: tier)
+    }
+
+    private func flushBeforeRestore(_ id: FolderID) async {
+        do {
+            try await flush(folder: id)
+        } catch {
+            watcherRestoreLog.error("recording changes before a restore failed: \(String(describing: error), privacy: .private)")
+        }
     }
 
     /// The subscription ended before its flush marker could be delivered: stop waiting for it.

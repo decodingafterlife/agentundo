@@ -13,13 +13,29 @@ package struct StoreTestHooks: Sendable {
     package var afterCopy: (@Sendable (_ copied: Int) -> Void)?
     /// Called on the store queue after the snapshot directory was published, before it is recorded.
     package var afterPublish: (@Sendable () -> Void)?
+    /// Restore: called once the "before restore" snapshot is recorded, before any file is changed.
+    package var afterBeforeSnapshot: (@Sendable () -> Void)?
+    /// Restore: called on the store queue after each change to the folder, with the count so far.
+    package var afterRestoreStep: (@Sendable (_ steps: Int) -> Void)?
+    /// Restore: an `errno` to fail the change to a path with, instead of making it.
+    package var restoreError: (@Sendable (_ relativePath: String) -> Int32?)?
+    /// Restore: called after every change, before the "restore" snapshot is recorded.
+    package var beforeRestoreRecord: (@Sendable () -> Void)?
 
     package init(cloneError: (@Sendable (String) -> Int32?)? = nil, isDataless: (@Sendable (String) -> Bool)? = nil,
-                 afterCopy: (@Sendable (Int) -> Void)? = nil, afterPublish: (@Sendable () -> Void)? = nil) {
+                 afterCopy: (@Sendable (Int) -> Void)? = nil, afterPublish: (@Sendable () -> Void)? = nil,
+                 afterBeforeSnapshot: (@Sendable () -> Void)? = nil,
+                 afterRestoreStep: (@Sendable (Int) -> Void)? = nil,
+                 restoreError: (@Sendable (String) -> Int32?)? = nil,
+                 beforeRestoreRecord: (@Sendable () -> Void)? = nil) {
         self.cloneError = cloneError
         self.isDataless = isDataless
         self.afterCopy = afterCopy
         self.afterPublish = afterPublish
+        self.afterBeforeSnapshot = afterBeforeSnapshot
+        self.afterRestoreStep = afterRestoreStep
+        self.restoreError = restoreError
+        self.beforeRestoreRecord = beforeRestoreRecord
     }
 }
 

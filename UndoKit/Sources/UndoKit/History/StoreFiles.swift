@@ -417,6 +417,13 @@ enum StoreUnlock {
         }
     }
 
+    /// Removes the ACL of the child `name` of `parentFD`, without opening or following it.
+    static func removeACL(_ name: String, in parentFD: Int32) -> Int32 {
+        var request = attributes(common: ATTR_CMN_EXTENDED_SECURITY)
+        var noACL = noACLRequest
+        return setattrlistat(parentFD, name, &request, &noACL, noACLRequestSize, UInt32(FSOPT_NOFOLLOW)) == 0 ? 0 : errno
+    }
+
     /// Unlocks an open directory, so entries can be deleted from it.
     static func unlockDirectory(_ fd: Int32, path: String) throws {
         var info = stat()

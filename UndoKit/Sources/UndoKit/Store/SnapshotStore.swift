@@ -26,10 +26,10 @@ public actor SnapshotStore {
     public let journal: Journal
     public let locations: EngineLocations
     let layout: StoreLayout
-    private let hooks: StoreTestHooks
+    let hooks: StoreTestHooks
     /// The engine's data folder and store, never walked into.
-    private let excluded: Set<FileIdentity>
-    private let storeDevice: dev_t
+    let excluded: Set<FileIdentity>
+    let storeDevice: dev_t
     private var lastOperation: Task<Void, Never>?
 
     private init(journal: Journal, locations: EngineLocations, hooks: StoreTestHooks,
@@ -148,12 +148,12 @@ public actor SnapshotStore {
 
     // MARK: Running a capture
 
-    private func folder(_ id: FolderID) async throws -> Folder {
+    func folder(_ id: FolderID) async throws -> Folder {
         guard let folder = try await journal.folder(id) else { throw Problem.unknownFolder(id) }
         return folder
     }
 
-    private static func rules(of folder: Folder) throws -> IgnoreRules {
+    static func rules(of folder: Folder) throws -> IgnoreRules {
         try IgnoreRules(folder.ignoreRules, caseSensitive: folder.caseSensitive)
     }
 
@@ -177,8 +177,12 @@ public actor SnapshotStore {
         return result
     }
 
-    private func copyAndRecord(_ folder: Folder, scope: CaptureScope, rules: IgnoreRules, trigger: SnapshotTrigger,
-                               label: String?, sessionID: String?, agent: String?, eventID: UInt64?) async throws
+    /// With `recordEmpty`, a snapshot is recorded even when nothing changed (a restore's "before
+    /// restore" and "restore" snapshots mark a point in the timeline). `finishesRestore` is the pending
+    /// restore whose row the snapshot's transaction deletes.
+    func copyAndRecord(_ folder: Folder, scope: CaptureScope, rules: IgnoreRules, trigger: SnapshotTrigger,
+                       label: String?, sessionID: String?, agent: String?, eventID: UInt64?,
+                       recordEmpty: Bool = false, finishesRestore: String? = nil) async throws
         -> CaptureResult
     {
         let roots: [String]? = if case .paths(let paths) = scope { paths } else { nil }
@@ -194,7 +198,7 @@ public actor SnapshotStore {
             } onCancel: {
                 job.cancel.set()
             }
-            guard !outcome.entries.isEmpty else {
+            guard !outcome.entries.isEmpty || recordEmpty else {
                 try await discard(pending)
                 return CaptureResult(snapshot: nil, outcome)
             }
@@ -206,7 +210,7 @@ public actor SnapshotStore {
             }
             let snapshot = try await journal.record(SnapshotDraft(
                 uuid: pending.uuid, folderID: folder.id, trigger: trigger, label: label, sessionID: sessionID,
-                agent: agent, entries: outcome.entries, lastEventID: eventID))
+                agent: agent, entries: outcome.entries, lastEventID: eventID, finishesRestore: finishesRestore))
             return CaptureResult(snapshot: snapshot, outcome)
         } catch {
             // Best effort: if this fails too, the pending row stays and the startup check finishes it.
@@ -229,7 +233,7 @@ public actor SnapshotStore {
 
     /// Runs operations one after another: a capture reads the history, copies, then records, and
     /// another one in between would compare against a history about to change.
-    private func serialized<T: Sendable>(_ operation: @escaping @Sendable (SnapshotStore) async throws -> T)
+    func serialized<T: Sendable>(_ operation: @escaping @Sendable (SnapshotStore) async throws -> T)
         async throws -> T
     {
         let previous = lastOperation

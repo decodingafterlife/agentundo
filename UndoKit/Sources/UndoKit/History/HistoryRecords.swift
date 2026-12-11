@@ -13,6 +13,9 @@ public enum SnapshotTrigger: String, Sendable, Codable, CaseIterable {
     /// Changes found after the agent was not watching (a restart, dropped events): recorded when
     /// found, without their intermediate versions.
     case rescan
+    /// The state a restore left: recorded right after it, labelled with the time restored to and who
+    /// started it.
+    case restore
 }
 
 /// What a path was at a snapshot. A rename is recorded as `deleted` (with `movedTo`) at the old path
@@ -162,11 +165,14 @@ public struct SnapshotDraft: Sendable, Equatable {
     /// The FSEvents event ID these changes bring the folder up to: saved with the snapshot, in the
     /// same transaction, so watching resumes after it.
     public var lastEventID: UInt64?
+    /// The pending restore this snapshot completes: its row is deleted in the same transaction.
+    public var finishesRestore: String?
 
     public init(uuid: String = UUID().uuidString, folderID: FolderID?, trigger: SnapshotTrigger,
                 label: String? = nil, sessionID: String? = nil, agent: String? = nil, entries: [EntryDraft],
-                lastEventID: UInt64? = nil) {
+                lastEventID: UInt64? = nil, finishesRestore: String? = nil) {
         self.lastEventID = lastEventID
+        self.finishesRestore = finishesRestore
         self.uuid = uuid
         self.folderID = folderID
         self.trigger = trigger
@@ -318,6 +324,11 @@ public enum AlertKind: String, Sendable, Equatable, CaseIterable {
     case folderMissing = "folder_missing"
     /// A different folder now sits at a watched folder's path. It is not watched in its place.
     case folderReplaced = "folder_replaced"
+    /// A restore stopped part way (the agent stopped): some paths were restored, others not. Its
+    /// "before restore" snapshot undoes it.
+    case restoreInterrupted = "restore_interrupted"
+    /// A restore finished, but some paths were skipped or failed.
+    case restoreIncomplete = "restore_incomplete"
 }
 
 public struct Alert: Sendable, Equatable {

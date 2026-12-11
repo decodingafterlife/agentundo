@@ -401,6 +401,9 @@ public actor Journal {
                                  draft.label, draft.sessionID, draft.agent])
             let snapshotID = db.lastInsertedRowID
             try db.execute(sql: "DELETE FROM pending_snapshots WHERE uuid = ?", arguments: [draft.uuid])
+            if let restore = draft.finishesRestore {
+                try db.execute(sql: "DELETE FROM pending_restores WHERE uuid = ?", arguments: [restore])
+            }
             if let eventID = draft.lastEventID, let folderID = draft.folderID {
                 try db.execute(sql: "UPDATE folders SET last_event_id = ? WHERE id = ?",
                                arguments: [Int64(bitPattern: eventID), folderID])
@@ -522,7 +525,7 @@ public actor Journal {
         return try await pool.read { try Entry.fetchAll($0, sql: query.sql, arguments: query.arguments) }
     }
 
-    private static func key(_ relativePath: String, folder: FolderID, _ db: Database) throws -> String {
+    static func key(_ relativePath: String, folder: FolderID, _ db: Database) throws -> String {
         guard let caseSensitive = try Bool.fetchOne(db, sql: "SELECT case_sensitive FROM folders WHERE id = ?",
                                                     arguments: [folder]) else {
             throw Problem.unknownFolder(folder)

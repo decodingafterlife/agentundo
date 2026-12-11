@@ -30,3 +30,11 @@
   found by a full rescan when that position cannot be trusted; dropped events also trigger a rescan.
   A watched folder that disappears is reported and never recorded as deleted. Times when AgentUndo
   was not running are recorded, so a restore to such a time can say so.
+- Restore: a file, a set of paths or a whole folder goes back to how it was at a time or a
+  snapshot. A dry run shows every change first and writes nothing; deletions, and unlocking locked
+  files or files whose ACL denies deletion, need their own confirmation, and the restore refuses to
+  run if the folder changed since the preview. The current state is always saved first, so every restore can be undone. Files are put
+  in place atomically under a temporary name, with their permissions, flags, dates, extended
+  attributes and ACLs; names keep their exact bytes; ignored paths and symlinked folders are never
+  touched. Anything that cannot be restored is reported with the reason, and a restore interrupted by
+  a crash is cleaned up and reported at the next start.

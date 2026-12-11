@@ -74,10 +74,16 @@ public struct IgnoreRules: Sendable, Equatable {
     }
 
     /// Whether the item with these path-key components matches a rule itself. A walk that never enters
-    /// ignored directories needs only this.
+    /// ignored directories needs only this. Items a restore is working on (`restoreTemporaryPrefix`)
+    /// always match, whatever the folder's rules say.
     func matches(keys: ArraySlice<String>, isDirectory: Bool) -> Bool {
-        rules.contains { $0.matches(keys, isDirectory: isDirectory) }
+        if let last = keys.last, last.hasPrefix(Self.restoreTemporaryPrefix) { return true }
+        return rules.contains { $0.matches(keys, isDirectory: isDirectory) }
     }
+
+    /// Names a restore gives the items it is building or has swapped out, in the folder being
+    /// restored: never watched, captured or restored. All ASCII lowercase, so path keys keep it as is.
+    public static let restoreTemporaryPrefix = ".agentundo-restore-"
 }
 
 struct Rule: Sendable {

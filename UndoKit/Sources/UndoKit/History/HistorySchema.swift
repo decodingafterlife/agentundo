@@ -56,7 +56,7 @@ enum HistorySchema {
               folder_id INTEGER REFERENCES folders(id) ON DELETE RESTRICT,
               created_at INTEGER NOT NULL,
               trigger TEXT NOT NULL CHECK (trigger IN
-                ('baseline', 'change', 'checkpoint', 'before_restore', 'missed_checkpoint', 'rescan')),
+                ('baseline', 'change', 'checkpoint', 'before_restore', 'missed_checkpoint', 'rescan', 'restore')),
               label TEXT,
               session_id TEXT,
               agent TEXT
@@ -116,6 +116,22 @@ enum HistorySchema {
               uuid TEXT PRIMARY KEY NOT NULL,
               folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE RESTRICT,
               started_at INTEGER NOT NULL
+            ) STRICT;
+
+            -- A restore that has started and not finished. Once before_snapshot_id is set, files in the
+            -- folder may have been changed; if the agent stops before the restore snapshot is recorded
+            -- (which deletes this row in its transaction), the next start removes the restore's
+            -- temporary items from `directories` (a JSON array of folder-relative paths, "" for the
+            -- folder itself) and reports the restore as interrupted.
+            CREATE TABLE pending_restores (
+              uuid TEXT PRIMARY KEY NOT NULL,
+              folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE RESTRICT,
+              target_snapshot_id INTEGER NOT NULL,
+              target_time INTEGER NOT NULL,
+              before_snapshot_id INTEGER,
+              initiator TEXT NOT NULL CHECK (initiator IN ('cli_terminal', 'cli', 'app')),
+              started_at INTEGER NOT NULL,
+              directories TEXT NOT NULL
             ) STRICT;
 
             -- Times the agent was not running, from its last sign of life (a heartbeat about once a
