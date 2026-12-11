@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds the Debug app and installs it at ~/Applications/AgentUndo.app, then registers its background
 # agent with launchd (SMAppService). The registration must point at a stable copy, never at
-# DerivedData. Replaces an earlier copy after stopping its agent.
+# DerivedData. Replaces an earlier copy after stopping its agent, and links ~/.local/bin/agentundo
+# to its CLI.
 #
 # Usage: scripts/dev-install.sh
 set -eu
@@ -74,4 +75,28 @@ while :; do
     sleep 1
 done
 echo "Installed: $installed"
-echo "CLI: $installed/Contents/Helpers/agentundo"
+
+# The command on PATH: a symlink in ~/.local/bin, replaced only if it is ours (it points into an
+# AgentUndo.app); anything else in its place is left alone.
+cli="$installed/Contents/Helpers/agentundo"
+bin_dir="$HOME/.local/bin"
+link="$bin_dir/agentundo"
+mkdir -p "$bin_dir"
+if [ -L "$link" ]; then
+    case "$(readlink "$link")" in
+        */AgentUndo.app/Contents/Helpers/agentundo) ln -sfn "$cli" "$link" ;;
+        *) echo "Left $link alone: it is a symlink to $(readlink "$link"), not to an AgentUndo.app" >&2 ;;
+    esac
+elif [ -e "$link" ]; then
+    echo "Left $link alone: it is not a symlink" >&2
+else
+    ln -s "$cli" "$link"
+fi
+echo "CLI: $link -> $cli"
+case ":$PATH:" in
+    *":$bin_dir:"*) ;;
+    *)
+        echo "$bin_dir is not on your PATH. Add it with:"
+        echo "  echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zprofile && source ~/.zprofile"
+        ;;
+esac

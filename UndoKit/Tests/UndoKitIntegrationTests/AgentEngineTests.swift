@@ -7,10 +7,10 @@ import UndoIPC
 import UndoTestSupport
 
 /// Quick timings so the engine's watchers record and retry within a test.
-private let engineWatchTiming = WatchTiming(quiet: .milliseconds(200), maximumDelay: .seconds(2),
+let engineWatchTiming = WatchTiming(quiet: .milliseconds(200), maximumDelay: .seconds(2),
                                             retryDelays: [.milliseconds(300)], missingRecheck: .milliseconds(300))
 
-private func engineConfiguration(_ locations: EngineLocations, clock: any WallClock = SystemWallClock(),
+func engineConfiguration(_ locations: EngineLocations, clock: any WallClock = SystemWallClock(),
                                  license: LicenseStatus = .noKey) -> AgentEngine.Configuration {
     var maintenance = MaintenanceScheduler.Timing()
     maintenance.lowSpaceThreshold = 0  // test images are small; low space is tested elsewhere
@@ -24,7 +24,7 @@ private func write(_ url: URL, _ text: String) throws {
     try Data(text.utf8).write(to: url)
 }
 
-private extension AgentEngine {
+extension AgentEngine {
     func expect(_ call: AgentCall) async throws -> AgentResponse {
         try await handle(call).get()
     }
@@ -37,7 +37,7 @@ private extension AgentEngine {
 
 /// Exports the engine's service on an in-process anonymous listener, as the agent does on its Mach
 /// service.
-private final class EngineListener: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
+final class EngineListener: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
     // @unchecked: the listener and delegate are set once in init and only used by XPC afterwards.
     let listener = NSXPCListener.anonymous()
     private let delegate: AgentListenerDelegate
@@ -69,7 +69,7 @@ struct AgentEngineTests {
 
         guard case .hello(let hello) = try await client.request(.hello, timeout: .seconds(5)) else { Issue.record(); return }
         #expect(hello.protocolVersion == AgentProtocol.version && hello.state == "running")
-        guard case .folder(let folder, let reattached) = try await client.request(.watch(path: watched.path), timeout: .seconds(30))
+        guard case let (folder, reattached)? = (try await client.request(.watch(path: watched.path, requestID: nil), timeout: .seconds(30))).watchedFolder
         else { Issue.record(); return }
         #expect(!reattached && folder.state == "watching")
 
@@ -82,8 +82,7 @@ struct AgentEngineTests {
         #expect(try await journal.history(of: "a.txt").count == 2)  // the checkpoint flushed the edit first
 
         try FileManager.default.removeItem(at: watched.appendingPathComponent("a.txt"))
-        guard case .restorePreview(let preview) = try await client.request(.previewRestore(RestoreRequest(
-            folderID: folder.id, paths: nil, at: nil, snapshotID: checkpoint.id, initiator: "cli")), timeout: .seconds(30))
+        guard case .restorePreview(let preview) = try await client.request(.previewRestore(RestoreRequest(paths: [watched.path], target: .snapshot(checkpoint.id), initiator: "cli")), timeout: .seconds(30))
         else { Issue.record(); return }
         #expect(preview.actions.map(\.path) == ["a.txt"])
         guard case .restoreResult(let result) = try await client.request(.confirmRestore(RestoreConfirm(
@@ -124,7 +123,7 @@ struct AgentEngineTests {
         try write(dist.appendingPathComponent("app.js"), "built")
         let engine = AgentEngine(configuration: engineConfiguration(locations))
         await engine.start()
-        guard case .folder(let folder, _) = try await engine.expect(.watch(path: watched.path)) else { Issue.record(); return }
+        _ = try await engine.expect(.watch(path: watched.path, requestID: nil))
         let journal = try #require(await engine.currentJournal)
 
         // The hook could not reach the agent and spooled the checkpoint; then the command ran.
@@ -137,14 +136,13 @@ struct AgentEngineTests {
 
         await engine.runTick()  // ingests the spool
         #expect(try await journal.allSnapshots().count == before)  // no snapshot of the folder without dist
-        guard case .timeline(let timeline) = try await engine.expect(.timeline(folderID: folder.id, since: nil, until: nil, limit: 50))
+        guard case .timeline(let timeline) = try await engine.expect(.timeline(path: watched.path, since: nil, until: nil, limit: 50))
         else { Issue.record(); return }
-        let labelled = try #require(timeline.first { !$0.missedCheckpoints.isEmpty })
+        let labelled = try #require(timeline.snapshots.first { !$0.missedCheckpoints.isEmpty })
         #expect(labelled.missedCheckpoints.map(\.label) == ["Bash: rm -rf dist"])
         #expect(labelled.missedCheckpoints[0].approximate && labelled.missedCheckpoints[0].gapNotice == nil)
 
-        guard case .restorePreview(let preview) = try await engine.expect(.previewRestore(RestoreRequest(
-            folderID: folder.id, paths: nil, at: nil, snapshotID: labelled.id, initiator: "cli"))) else { Issue.record(); return }
+        guard case .restorePreview(let preview) = try await engine.expect(.previewRestore(RestoreRequest(paths: [watched.path], target: .snapshot(labelled.id), initiator: "cli"))) else { Issue.record(); return }
         guard case .restoreResult(let result) = try await engine.expect(.confirmRestore(RestoreConfirm(
             planHash: preview.planHash, allowDeletes: true, unlockLocked: false, initiator: "cli"))) else { Issue.record(); return }
         #expect(result.isComplete)
@@ -163,7 +161,7 @@ struct AgentEngineTests {
 
         let engine = AgentEngine(configuration: engineConfiguration(locations))
         await engine.start()
-        for folder in [gone, locked, fine] { _ = try await engine.expect(.watch(path: folder.path)) }
+        for folder in [gone, locked, fine] { _ = try await engine.expect(.watch(path: folder.path, requestID: nil)) }
         await engine.stop()
 
         try FileManager.default.removeItem(at: gone)
@@ -301,7 +299,7 @@ struct AgentEngineTests {
             close(fd)
         }))
         await engine.start()
-        _ = try await engine.expect(.watch(path: watched.path))
+        _ = try await engine.expect(.watch(path: watched.path, requestID: nil))
         let journal = try #require(await engine.currentJournal)
         try await journal.makeBackup(in: locations.backupsDirectory)
 
@@ -341,15 +339,15 @@ struct AgentEngineTests {
         let clock = TestWallClock(Date())
         let engine = AgentEngine(configuration: engineConfiguration(locations, clock: clock))
         await engine.start()
-        guard case .folder(let folder, _) = try await engine.expect(.watch(path: watched.path)) else { Issue.record(); return }
-        #expect(try await engine.handle(.unwatch(folderID: folder.id, keepHistory: false))
+        guard case let (folder, _)? = (try await engine.expect(.watch(path: watched.path, requestID: nil))).watchedFolder else { Issue.record(); return }
+        #expect(try await engine.handle(.unwatch(path: watched.path, keepHistory: false))
             == .failure(.refused("deleting a folder's history needs confirmation in the AgentUndo app")))
-        guard case .unwatched = try await engine.expect(.unwatch(folderID: folder.id, keepHistory: true)) else { Issue.record(); return }
+        guard case .unwatched = try await engine.expect(.unwatch(path: watched.path, keepHistory: true)) else { Issue.record(); return }
         #expect(try await engine.folderInfo(folder.path) == nil)
 
         try write(watched.appendingPathComponent("a.txt"), "v2")  // changed while not watched
         clock.advance(by: 3 * 86_400)
-        guard case .folder(let back, let reattached) = try await engine.expect(.watch(path: watched.path)) else { Issue.record(); return }
+        guard case let (back, reattached)? = (try await engine.expect(.watch(path: watched.path, requestID: nil))).watchedFolder else { Issue.record(); return }
         #expect(reattached && back.id == folder.id)
         let journal = try #require(await engine.currentJournal)
         #expect(try await journal.history(of: "a.txt").count == 2)
@@ -358,12 +356,12 @@ struct AgentEngineTests {
         // Unwatched past the Free window: cleanup forgets it and removes its store folder.
         let uuid = try #require(try await journal.folder(folder.id)).uuid
         #expect(FileManager.default.fileExists(atPath: locations.storeRoot.appendingPathComponent(uuid).path))
-        _ = try await engine.expect(.unwatch(folderID: folder.id, keepHistory: true))
+        _ = try await engine.expect(.unwatch(path: watched.path, keepHistory: true))
         clock.advance(by: 8 * 86_400)
         await engine.runTick()
         #expect(try await journal.folder(folder.id) == nil)
         #expect(!FileManager.default.fileExists(atPath: locations.storeRoot.appendingPathComponent(uuid).path))
-        guard case .folder(let fresh, let freshReattached) = try await engine.expect(.watch(path: watched.path)) else { Issue.record(); return }
+        guard case let (fresh, freshReattached)? = (try await engine.expect(.watch(path: watched.path, requestID: nil))).watchedFolder else { Issue.record(); return }
         #expect(!freshReattached)
         #expect(try #require(try await journal.folder(fresh.id)).uuid != uuid)
         #expect(try await journal.history(of: "a.txt").count == 1)  // a new baseline, nothing older
@@ -379,7 +377,7 @@ struct AgentEngineTests {
         configuration.watchTiming = WatchTiming(quiet: .seconds(60), maximumDelay: .seconds(120))
         let engine = AgentEngine(configuration: configuration)
         await engine.start()
-        _ = try await engine.expect(.watch(path: watched.path))
+        _ = try await engine.expect(.watch(path: watched.path, requestID: nil))
         let journal = try #require(await engine.currentJournal)
         try write(watched.appendingPathComponent("late.txt"), "written just before the lid closed")
         try await Task.sleep(for: .milliseconds(300))  // seen by FSEvents, far from settled
@@ -397,4 +395,11 @@ private func resolvedPath(_ path: String) -> String? {
     guard let real = realpath(path, nil) else { return nil }
     defer { free(real) }
     return String(cString: real)
+}
+
+extension AgentResponse {
+    /// The folder and whether it was reattached, for a `.watched` response.
+    var watchedFolder: (folder: FolderInfo, reattached: Bool)? {
+        if case .watched(let result) = self { (result.folder, result.reattached) } else { nil }
+    }
 }

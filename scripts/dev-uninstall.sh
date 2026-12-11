@@ -1,6 +1,7 @@
 #!/bin/sh
 # Unregisters the dev install's background agent, boots out any stale launchd job with our label,
-# and removes ~/Applications/AgentUndo.app. Run it before switching build locations.
+# removes ~/Applications/AgentUndo.app and the ~/.local/bin/agentundo link dev-install made. Run it
+# before switching build locations.
 #
 # Usage: scripts/dev-uninstall.sh [--reset-privacy] [--delete-data]
 #   --reset-privacy  forget the Files and Folders answers given to AgentUndo (tccutil), so the
@@ -29,9 +30,9 @@ label="$app_id.agent"
 if [ -d "$installed" ]; then
     "$installed/Contents/MacOS/AgentUndo" --unregister-agent || true
     if [ "$reset_privacy" -eq 1 ]; then
-        # Needs the bundle still registered with LaunchServices, so before the copy is removed.
+        # Needs the bundle still registered with LaunchServices, so before the copy is removed. The
+        # agent's answers are kept under the app's identifier: there is no separate entry for it.
         tccutil reset All "$app_id" || true
-        tccutil reset All "$label" || true
     fi
 elif [ "$reset_privacy" -eq 1 ]; then
     echo "No installed copy: privacy answers can only be reset while it is installed." >&2
@@ -47,6 +48,15 @@ if [ -d "$installed" ]; then
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$installed" || true
     rm -rf "$installed"
     echo "Removed $installed"
+fi
+
+# The PATH link dev-install made, only if it still points into an AgentUndo.app.
+link="$HOME/.local/bin/agentundo"
+if [ -L "$link" ]; then
+    case "$(readlink "$link")" in
+        */AgentUndo.app/Contents/Helpers/agentundo) rm "$link"; echo "Removed $link" ;;
+        *) echo "Left $link alone: it does not point into an AgentUndo.app" >&2 ;;
+    esac
 fi
 
 if [ "$delete_data" -eq 1 ]; then

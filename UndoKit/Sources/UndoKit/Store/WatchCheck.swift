@@ -24,6 +24,10 @@ public enum WatchRefusal: Error, Equatable, CustomStringConvertible {
     case containsStore(folder: String, data: String)
     case insideStore(folder: String, data: String)
     case alreadyWatched(String)
+    /// The folder is inside a watched folder (its history is already kept there).
+    case insideWatched(folder: String, watched: String)
+    /// The folder contains a watched folder.
+    case containsWatched(folder: String, watched: String)
 
     public var description: String {
         switch self {
@@ -39,6 +43,10 @@ public enum WatchRefusal: Error, Equatable, CustomStringConvertible {
         case .insideStore(let folder, let data):
             "\(folder) is inside AgentUndo's own data (\(data)) and cannot be watched."
         case .alreadyWatched(let path): "\(path) is already watched"
+        case .insideWatched(let folder, let watched):
+            "\(folder) is inside \(watched), which is already watched: its changes are already kept there."
+        case .containsWatched(let folder, let watched):
+            "\(folder) contains \(watched), which is already watched. Unwatch \(watched) first, then watch \(folder)."
         }
     }
 }
@@ -50,6 +58,8 @@ struct WatchTarget: Sendable {
     var identity: FileIdentity
     var caseSensitive: Bool
     var deviceUUID: String?
+    /// The folder's identity, then each folder above it up to the root (through `..`).
+    var chain: [FileIdentity] = []
 }
 
 enum WatchCheck {
@@ -85,7 +95,8 @@ enum WatchCheck {
         let data = try identityAndAncestors(of: dataRoot)
         if data.contains(folderIdentity) { throw WatchRefusal.containsStore(folder: canonical, data: dataRoot) }
         let dataIdentities = Set([try identity(of: dataRoot), try identity(of: storeRoot)])
-        if !dataIdentities.isDisjoint(with: try identityAndAncestors(fd: fd, path: path)) {
+        let chain = try identityAndAncestors(fd: fd, path: path)
+        if !dataIdentities.isDisjoint(with: chain) {
             throw WatchRefusal.insideStore(folder: canonical, data: dataRoot)
         }
 
@@ -93,7 +104,38 @@ enum WatchCheck {
         let caseValue = fpathconf(fd, _PC_CASE_SENSITIVE)
         if caseValue == -1 && errno != 0 { throw StoreFiles.Problem.system("fpathconf", path: path, errno: errno) }
         let uuid = FSEventsCopyUUIDForDevice(info.st_dev).flatMap { CFUUIDCreateString(nil, $0) as String? }
-        return WatchTarget(path: canonical, identity: folderIdentity, caseSensitive: caseValue == 1, deviceUUID: uuid)
+        return WatchTarget(path: canonical, identity: folderIdentity, caseSensitive: caseValue == 1, deviceUUID: uuid,
+                           chain: chain)
+    }
+
+    /// Refuses a target that is a watched folder under another spelling, lies inside one or contains
+    /// one, compared by device and inode so symlinks and firmlinks cannot get around it. Watched
+    /// folders are examined with `stat` on each prefix of their stored (canonical) path: nothing is
+    /// opened, so a folder macOS no longer lets AgentUndo read never shows a dialog here. A prefix
+    /// that no longer exists cannot be the target or above it, and is passed over. Blocking.
+    static func checkOverlapBlocking(_ target: WatchTarget, watched: [(path: String, rootInode: UInt64?)]) throws {
+        let above = Set(target.chain.dropFirst())
+        for folder in watched {
+            var info = stat()
+            if stat(folder.path, &info) == 0 {
+                let identity = FileIdentity(info)
+                if identity == target.identity { throw WatchRefusal.alreadyWatched(folder.path) }
+                if above.contains(identity) { throw WatchRefusal.insideWatched(folder: target.path, watched: folder.path) }
+            } else if errno != ENOENT && errno != ENOTDIR {
+                throw StoreFiles.Problem.system("stat", path: folder.path, errno: errno)
+            }
+            var prefix = ""
+            for component in folder.path.split(separator: "/", omittingEmptySubsequences: true).dropLast() {
+                prefix += "/" + component
+                guard stat(prefix, &info) == 0 else {
+                    if errno == ENOENT || errno == ENOTDIR { break }
+                    throw StoreFiles.Problem.system("stat", path: prefix, errno: errno)
+                }
+                if FileIdentity(info) == target.identity {
+                    throw WatchRefusal.containsWatched(folder: target.path, watched: folder.path)
+                }
+            }
+        }
     }
 
     static func identity(of path: String) throws -> FileIdentity {

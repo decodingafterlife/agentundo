@@ -180,9 +180,11 @@ public actor Watcher {
 
     /// Starts watching a new folder: checks it, takes its baseline and watches it from the event
     /// read before the baseline started, so changes made during the baseline are recorded too.
-    public func watch(_ path: String) async throws -> (folder: Folder, baseline: CaptureResult) {
+    public func watch(_ path: String, progress: CopyProgress? = nil) async throws
+        -> (folder: Folder, baseline: CaptureResult)
+    {
         let eventID = source.currentEventID()
-        let (folder, baseline) = try await store.watch(path, eventID: eventID)
+        let (folder, baseline) = try await store.watch(path, eventID: eventID, progress: progress)
         guard let recorded = try await journal.folder(folder.id) else { throw SnapshotStore.Problem.unknownFolder(folder.id) }
         try await startWatching(recorded, isNew: true)
         return (recorded, baseline)

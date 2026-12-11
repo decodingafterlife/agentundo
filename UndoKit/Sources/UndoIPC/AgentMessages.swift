@@ -10,7 +10,7 @@ import Foundation
 /// deny with the plan hash), registered with a `registerAppCallback` call, so the agent can ask the
 /// user before running a restore an MCP client requested (initiator `mcp`). Adding them bumps this.
 public enum AgentProtocol {
-    public static let version = 1
+    public static let version = 2
 
     static func encoder() -> PropertyListEncoder {
         let encoder = PropertyListEncoder()
@@ -47,13 +47,21 @@ public enum AgentCall: Codable, Sendable, Equatable {
     case status
     case alerts
     case dismissAlert(id: Int64)
-    case watch(path: String)
-    /// `keepHistory: false` (deleting the history now) needs confirmation in the app; refused
-    /// otherwise. With `true`, the history expires with the normal retention, and watching the
-    /// folder again before then reattaches it.
-    case unwatch(folderID: Int64, keepHistory: Bool)
+    /// Watches the folder at `path` (absolute; the agent does not resolve symlinks for it). With a
+    /// `requestID`, `progress(requestID:)` reports how the check and the baseline are going.
+    case watch(path: String, requestID: String?)
+    /// Where the `watch` with this request ID has got to; nil once it has finished (or if unknown).
+    case progress(requestID: String)
+    /// `path` is the watched folder itself. `keepHistory: false` (deleting the history now) needs
+    /// confirmation in the app; refused otherwise. With `true`, the history expires with the normal
+    /// retention, and watching the folder again before then reattaches it.
+    case unwatch(path: String, keepHistory: Bool)
     case listFolders
-    case timeline(folderID: Int64, since: Date?, until: Date?, limit: Int)
+    /// For a watched folder's own path: its snapshots and gaps, newest first (`.timeline`). For a
+    /// path inside one: that path's versions (`.pathHistory`); `since` and `until` do not apply.
+    case timeline(path: String, since: Date?, until: Date?, limit: Int)
+    /// The recorded versions of one path inside a watched folder, newest first.
+    case pathHistory(path: String, limit: Int)
     case previewRestore(RestoreRequest)
     case confirmRestore(RestoreConfirm)
     /// Records the changes made so far in the watched folder holding `path`, then a checkpoint.
@@ -88,10 +96,12 @@ public enum AgentResponse: Codable, Sendable, Equatable {
     case status(AgentStatusInfo)
     case alerts([AlertInfo])
     case done
-    case folder(FolderInfo, reattached: Bool)
+    case watched(WatchResultInfo)
     case unwatched(at: Date)
     case folders([FolderInfo])
-    case timeline([SnapshotInfo])
+    case timeline(TimelineInfo)
+    case pathHistory(PathHistoryInfo)
+    case progress(ProgressInfo?)
     case restorePreview(RestorePreviewInfo)
     case restoreResult(RestoreResultInfo)
     case checkpoint(SnapshotInfo)
@@ -106,6 +116,9 @@ public enum AgentError: Error, Codable, Sendable, Equatable, CustomStringConvert
     case notReady(state: String)
     /// The request cannot be done as asked (a refused watch, a restore problem); `reason` says why.
     case refused(String)
+    /// macOS's privacy settings do not let the agent read the folder (`path`); `message` says where
+    /// to allow it.
+    case privacyDenied(path: String, message: String)
     /// The folder changed since the restore preview: preview it again.
     case planChanged
     case notFound(String)
@@ -117,6 +130,7 @@ public enum AgentError: Error, Codable, Sendable, Equatable, CustomStringConvert
             "the background agent (AgentUndo \(version), protocol \(agent)) does not match this program (protocol \(client)): reinstall AgentUndo, or quit and reopen it to restart the agent"
         case .notReady(let state): "the background agent is not ready: \(state)"
         case .refused(let reason): reason
+        case .privacyDenied(_, let message): message
         case .planChanged: "the folder changed since the preview; review the restore again"
         case .notFound(let what): "not found: \(what)"
         case .failed(let reason): reason
@@ -231,21 +245,31 @@ public struct MissedCheckpointInfo: Codable, Sendable, Equatable {
     }
 }
 
+/// What a restore goes back to.
+public enum RestoreTarget: Codable, Sendable, Equatable {
+    /// The state at this time (the newest snapshot at or before it).
+    case time(Date)
+    /// Any snapshot of the folder (ids from the timeline).
+    case snapshot(Int64)
+    /// A checkpoint: refused if that snapshot is not one.
+    case checkpoint(Int64)
+    /// The "before restore" snapshot a restore saved: undoes that restore. Refused if that snapshot
+    /// is not one.
+    case beforeRestore(Int64)
+}
+
 public struct RestoreRequest: Codable, Sendable, Equatable {
-    public var folderID: Int64
-    /// Folder-relative paths, each with everything below it; nil for the whole folder.
-    public var paths: [String]?
-    /// Restore to this time, or to `snapshotID` (exactly one of the two).
-    public var at: Date?
-    public var snapshotID: Int64?
+    /// Absolute paths, all in one watched folder, each restored with everything below it; the
+    /// folder's own path restores the whole folder. The agent finds the folder (compared as its
+    /// volume compares names, then by device and inode along the path).
+    public var paths: [String]
+    public var target: RestoreTarget
     /// `cli_terminal`, `cli`, `app` (or `mcp`, reserved).
     public var initiator: String
 
-    public init(folderID: Int64, paths: [String]?, at: Date?, snapshotID: Int64?, initiator: String) {
-        self.folderID = folderID
+    public init(paths: [String], target: RestoreTarget, initiator: String) {
         self.paths = paths
-        self.at = at
-        self.snapshotID = snapshotID
+        self.target = target
         self.initiator = initiator
     }
 }
@@ -283,6 +307,9 @@ public struct RestorePreviewInfo: Codable, Sendable, Equatable {
     public var planHash: String
     public var folderPath: String
     public var targetTime: Date
+    /// The snapshot whose state is restored (for a time: the newest at or before it).
+    public var snapshotID: Int64
+    public var snapshotTime: Date
     public var actions: [RestoreActionInfo]
     /// Paths that cannot be restored, with the reason.
     public var cannot: [String]
@@ -294,12 +321,15 @@ public struct RestorePreviewInfo: Codable, Sendable, Equatable {
     public var gapNotice: String?
     public var notes: [String]
 
-    public init(planHash: String, folderPath: String, targetTime: Date, actions: [RestoreActionInfo],
+    public init(planHash: String, folderPath: String, targetTime: Date, snapshotID: Int64, snapshotTime: Date,
+                actions: [RestoreActionInfo],
                 cannot: [String], unchanged: Int, ignored: Int, deletions: Int, locked: Int, gapNotice: String?,
                 notes: [String]) {
         self.planHash = planHash
         self.folderPath = folderPath
         self.targetTime = targetTime
+        self.snapshotID = snapshotID
+        self.snapshotTime = snapshotTime
         self.actions = actions
         self.cannot = cannot
         self.unchanged = unchanged
@@ -343,5 +373,99 @@ public struct DoctorCheck: Codable, Sendable, Equatable {
         self.name = name
         self.ok = ok
         self.detail = detail
+    }
+}
+
+/// A folder's timeline: snapshots and the gaps in the same range, each newest first.
+public struct TimelineInfo: Codable, Sendable, Equatable {
+    public var folderPath: String
+    public var snapshots: [SnapshotInfo]
+    public var gaps: [GapInfo]
+
+    public init(folderPath: String, snapshots: [SnapshotInfo], gaps: [GapInfo]) {
+        self.folderPath = folderPath
+        self.snapshots = snapshots
+        self.gaps = gaps
+    }
+}
+
+/// A time when changes were not recorded as they happened.
+public struct GapInfo: Codable, Sendable, Equatable {
+    /// `stopped`, `crashed`, `recovered` or `unwatched`.
+    public var kind: String
+    public var startedAt: Date
+    public var endedAt: Date
+
+    public init(kind: String, startedAt: Date, endedAt: Date) {
+        self.kind = kind
+        self.startedAt = startedAt
+        self.endedAt = endedAt
+    }
+}
+
+/// The recorded versions of one path.
+public struct PathHistoryInfo: Codable, Sendable, Equatable {
+    public var folderPath: String
+    /// As recorded (the newest spelling), relative to the folder.
+    public var relativePath: String
+    public var versions: [PathVersionInfo]
+
+    public init(folderPath: String, relativePath: String, versions: [PathVersionInfo]) {
+        self.folderPath = folderPath
+        self.relativePath = relativePath
+        self.versions = versions
+    }
+}
+
+public struct PathVersionInfo: Codable, Sendable, Equatable {
+    public var snapshotID: Int64
+    public var time: Date
+    /// `file`, `dir`, `symlink` or `deleted`.
+    public var kind: String
+    public var size: Int64?
+    /// Why this version has no usable copy (`dataless`, `unreadable`, `missing_copy`), if so.
+    public var issue: String?
+
+    public init(snapshotID: Int64, time: Date, kind: String, size: Int64?, issue: String?) {
+        self.snapshotID = snapshotID
+        self.time = time
+        self.kind = kind
+        self.size = size
+        self.issue = issue
+    }
+}
+
+/// How a `watch` is going.
+public struct ProgressInfo: Codable, Sendable, Equatable {
+    /// `checking`, `waiting_for_permission`, `copying` or `recording`.
+    public var phase: String
+    public var files: Int
+    public var bytes: Int64
+    public var startedAt: Date
+
+    public init(phase: String, files: Int, bytes: Int64, startedAt: Date) {
+        self.phase = phase
+        self.files = files
+        self.bytes = bytes
+        self.startedAt = startedAt
+    }
+}
+
+/// What a `watch` did.
+public struct WatchResultInfo: Codable, Sendable, Equatable {
+    public var folder: FolderInfo
+    /// The folder was watched before and its history was still kept: it continues.
+    public var reattached: Bool
+    /// Files copied by the baseline (or, when reattached, by the comparison with the history).
+    public var files: Int
+    public var bytes: Int64
+    public var seconds: Double
+
+    public init(folder: FolderInfo, reattached: Bool, files: Int, bytes: Int64, seconds: Double) {
+        self.folder = folder
+        self.reattached = reattached
+        self.files = files
+        self.bytes = bytes
+        self.seconds = seconds
     }
 }

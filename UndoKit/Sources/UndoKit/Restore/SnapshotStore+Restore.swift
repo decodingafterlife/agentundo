@@ -213,7 +213,7 @@ extension SnapshotStore {
                 ])
             }
             return RestoreReport(targetTime: plan.targetTime, beforeSnapshot: beforeSnapshot, restoreSnapshot: restoreSnapshot,
-                                 restored: result.restored, notRestored: issues, gapNotice: plan.gapNotice, notes: plan.notes)
+                                 restored: result.restored, notRestored: issues, gapNotice: plan.gapNotice, notes: [RestorePlan.editorNote])
         } catch {
             // Nothing changed yet: forget the restore. Otherwise clean up as after an interruption (if
             // that fails too, the next start does it).

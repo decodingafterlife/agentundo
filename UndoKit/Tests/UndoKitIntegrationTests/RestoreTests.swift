@@ -122,8 +122,9 @@ struct RestoreTests {
 
             let plan = try await fixture.plan(folder.id, .paths(["a.txt"]), to: .time(target))
             #expect(plan.actions.map(\.kind) == [.replace])
-            #expect(plan.notes.contains(RestorePlan.editorNote))
+            #expect(plan.notes == [RestorePlan.undoNote])
             let report = try await fixture.restore(folder.id, .paths(["a.txt"]), to: .time(target), initiator: .app)
+            #expect(report.notes == [RestorePlan.editorNote])
             #expect(report.isComplete, "\(report.notRestored)")
             #expect(report.restored == ["a.txt"])
             #expect(try contents(path) == "version one")

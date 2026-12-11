@@ -406,7 +406,8 @@ enum RestorePlanner {
 
         let orderedActions = actions.sorted { $0.key.utf8.lexicographicallyPrecedes($1.key.utf8) }.map(\.value)
         let orderedCannot = cannot.sorted { $0.key.utf8.lexicographicallyPrecedes($1.key.utf8) }.map(\.value)
-        var notes = [RestorePlan.undoNote, RestorePlan.editorNote]
+        // Shown before the restore; the editor note comes with the result (`RestoreReport.notes`).
+        var notes = [RestorePlan.undoNote]
         if let gap = input.gapNotice { notes.insert(gap.message, at: 0) }
         return RestorePlan(folderID: input.folder.id, folderPath: input.folder.path, scope: input.scope, point: input.point,
                            targetSnapshot: input.targetSnapshot, targetTime: input.targetTime, actions: orderedActions,

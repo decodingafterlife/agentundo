@@ -69,7 +69,9 @@ public actor SnapshotStore {
     /// Starts watching `path`: checks it can be watched (`WatchRefusal`), records the folder with the
     /// default ignore rules, and takes its baseline snapshot. `eventID`, read before the baseline
     /// started, is saved with it: changes made during the baseline are replayed after it.
-    public func watch(_ path: String, eventID: UInt64? = nil) async throws -> (folder: Folder, baseline: CaptureResult) {
+    public func watch(_ path: String, eventID: UInt64? = nil, progress: CopyProgress? = nil) async throws
+        -> (folder: Folder, baseline: CaptureResult)
+    {
         let layout = layout
         let dataRoot = locations.root.path
         let target = try await StoreFiles.perform {
@@ -80,15 +82,18 @@ public actor SnapshotStore {
         where try PathKey.key(for: String(folder.path.dropFirst()), caseSensitive: target.caseSensitive) == newKey {
             throw WatchRefusal.alreadyWatched(target.path)
         }
+        let watched = try await journal.folders().map { (path: $0.path, rootInode: $0.rootInode) }
+        try await StoreFiles.perform { try WatchCheck.checkOverlapBlocking(target, watched: watched) }
         // The same folder (inode on this volume), unwatched while its history lasts: reattached, and
         // compared with that history instead of a new baseline.
         if let old = try await journal.unwatchedFolder(rootInode: UInt64(target.identity.inode)) {
             let folder = try await journal.reattach(old.id, path: target.path, deviceUUID: target.deviceUUID)
-            return (folder, try await rescan(folder: folder.id, eventID: eventID, deviceUUID: target.deviceUUID))
+            return (folder, try await rescan(folder: folder.id, eventID: eventID, deviceUUID: target.deviceUUID,
+                                             progress: progress))
         }
         let folder = try await journal.addFolder(path: target.path, caseSensitive: target.caseSensitive,
                                                  deviceUUID: target.deviceUUID, rootInode: UInt64(target.identity.inode))
-        return (folder, try await baseline(folder: folder.id, eventID: eventID))
+        return (folder, try await baseline(folder: folder.id, eventID: eventID, progress: progress))
     }
 
     /// Stops recording the folder; its history expires with the normal retention, and watching the
@@ -114,12 +119,15 @@ public actor SnapshotStore {
 
     /// Copies everything in the folder that the history does not already describe, and records
     /// what is gone as deleted.
-    public func baseline(folder: FolderID, eventID: UInt64? = nil) async throws -> CaptureResult {
+    public func baseline(folder: FolderID, eventID: UInt64? = nil, progress: CopyProgress? = nil) async throws
+        -> CaptureResult
+    {
         try await serialized { store in
             let folder = try await store.folder(folder)
             return try await store.run(folder, scope: .everything, rules: try Self.rules(of: folder),
                                        trigger: .baseline, label: nil, sessionID: nil, agent: nil,
-                                       events: eventID.map { EventState(id: $0, deviceUUID: folder.deviceUUID) })
+                                       events: eventID.map { EventState(id: $0, deviceUUID: folder.deviceUUID) },
+                                       progress: progress)
         }
     }
 
@@ -128,12 +136,14 @@ public actor SnapshotStore {
     /// `rescan`, then saves `eventID` and the volume's `deviceUUID` as where watching resumes.
     /// `trigger` is `baseline` for a folder with no history yet (its first baseline was interrupted).
     public func rescan(folder: FolderID, eventID: UInt64?, deviceUUID: String?,
-                       trigger: SnapshotTrigger = .rescan) async throws -> CaptureResult {
+                       trigger: SnapshotTrigger = .rescan, progress: CopyProgress? = nil) async throws
+        -> CaptureResult
+    {
         try await serialized { store in
             let folder = try await store.folder(folder)
             return try await store.run(folder, scope: .everything, rules: try Self.rules(of: folder),
                                        trigger: trigger, label: nil, sessionID: nil, agent: nil,
-                                       events: EventState(id: eventID, deviceUUID: deviceUUID))
+                                       events: EventState(id: eventID, deviceUUID: deviceUUID), progress: progress)
         }
     }
 
@@ -193,11 +203,13 @@ public actor SnapshotStore {
     }
 
     private func run(_ folder: Folder, scope: CaptureScope, rules: IgnoreRules, trigger: SnapshotTrigger,
-                     label: String?, sessionID: String?, agent: String?, events: EventState?) async throws
+                     label: String?, sessionID: String?, agent: String?, events: EventState?,
+                     progress: CopyProgress? = nil) async throws
         -> CaptureResult
     {
         let result = try await copyAndRecord(folder, scope: scope, rules: rules, trigger: trigger, label: label,
-                                             sessionID: sessionID, agent: agent, eventID: events?.id)
+                                             sessionID: sessionID, agent: agent, eventID: events?.id,
+                                             progress: progress)
         // Saved with the snapshot already, unless nothing was recorded or the volume UUID changed. If
         // the agent stops in between, the old state stays: the changes are found again, harmlessly.
         if let events, result.snapshot == nil || events.deviceUUID != folder.deviceUUID || events.id == nil {
@@ -211,7 +223,8 @@ public actor SnapshotStore {
     /// restore whose row the snapshot's transaction deletes.
     func copyAndRecord(_ folder: Folder, scope: CaptureScope, rules: IgnoreRules, trigger: SnapshotTrigger,
                        label: String?, sessionID: String?, agent: String?, eventID: UInt64?,
-                       recordEmpty: Bool = false, finishesRestore: String? = nil) async throws
+                       recordEmpty: Bool = false, finishesRestore: String? = nil,
+                       progress: CopyProgress? = nil) async throws
         -> CaptureResult
     {
         let roots: [String]? = if case .paths(let paths) = scope { paths } else { nil }
@@ -221,7 +234,8 @@ public actor SnapshotStore {
             let partial = try await StoreFiles.makePartialDirectory(pending, in: layout)
             let job = CopyJob(folderPath: folder.path, device: storeDevice, rules: rules, scope: scope,
                               current: current, excluded: excluded, partialDirectory: partial,
-                              storedPrefix: StoreLayout.snapshotRelative(pending), hooks: hooks, cancel: CancelFlag())
+                              storedPrefix: StoreLayout.snapshotRelative(pending), hooks: hooks, cancel: CancelFlag(),
+                              progress: progress)
             let outcome = try await withTaskCancellationHandler {
                 try await StoreFiles.perform { try Copier.runBlocking(job) }
             } onCancel: {
@@ -231,6 +245,7 @@ public actor SnapshotStore {
                 try await discard(pending)
                 return CaptureResult(snapshot: nil, outcome)
             }
+            progress?.set(.recording)
             let layout = layout
             let afterPublish = hooks.afterPublish
             try await StoreFiles.perform {

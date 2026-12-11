@@ -58,3 +58,13 @@
   before sleep, and is listed as AgentUndo in Login Items. Developer scripts install the Debug
   build in ~/Applications and register it, uninstall it (optionally forgetting privacy answers or
   deleting the data folder), and measure the agent at rest.
+- Command-line tool: `agentundo watch`, `unwatch`, `list`, `status`, `timeline`, `restore`,
+  `checkpoint`, `doctor`, `help` and `version`, with `--json` output and documented exit codes
+  (docs/cli.md). Restore takes paths and a time ("2 minutes ago", "yesterday 14:00", ISO 8601) or a
+  snapshot, checkpoint or before-restore id, shows a preview, asks in a terminal or needs `--yes`
+  without one, and prints the command that undoes it. Watching shows progress, refuses folders
+  inside or containing a watched folder, and checks that macOS allows reading the folder before
+  copying anything. Paths are matched to their watched folder even through symlinks or another
+  spelling. The timeline lists gaps in recording while the folder was watched (a brief one as a
+  restart) and a single file's versions; paths are listed in Finder's order. The dev install links
+  the tool into ~/.local/bin. The Xcode build has no warnings.

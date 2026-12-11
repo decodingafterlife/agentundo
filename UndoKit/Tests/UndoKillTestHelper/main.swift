@@ -66,7 +66,7 @@ if point == "engine" {
     await engine.start()
     // Several folders may be given, separated by "|".
     for path in arguments[2].split(separator: "|").map(String.init) {
-        if case .failure(let error) = await engine.handle(.watch(path: path)), error != .refused("\(path) is already watched") {
+        if case .failure(let error) = await engine.handle(.watch(path: path, requestID: nil)), error != .refused("\(path) is already watched") {
             FileHandle.standardError.write(Data("watch failed: \(error)\n".utf8))
         }
     }

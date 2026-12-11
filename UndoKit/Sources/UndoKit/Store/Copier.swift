@@ -81,6 +81,8 @@ struct CopyJob: Sendable {
     var storedPrefix: String
     var hooks: StoreTestHooks
     var cancel: CancelFlag
+    /// Counts copied files for a caller showing progress (a baseline from `watch`).
+    var progress: CopyProgress? = nil
 }
 
 /// What a copy found, besides the entries it made.
@@ -478,6 +480,7 @@ final class Copier {
         outcome.entries.append(draft(path, kind, info, storedPath: storedPath(path),
                                      issue: preserved ? nil : .metadataNotPreserved, linkTarget: linkTarget))
         outcome.copied += 1
+        job.progress?.copied(bytes: Int64(info.st_size))
         job.hooks.afterCopy?(outcome.copied)
     }
 

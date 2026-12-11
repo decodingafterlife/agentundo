@@ -73,7 +73,7 @@ struct AgentXPCTests {
     @Test("a request with another protocol version is refused with both versions, and nothing runs")
     func protocolMismatch() async throws {
         let service = AgentService()
-        let request = try AgentProtocol.encode(AgentRequest(.watch(path: "/nowhere"), protocolVersion: AgentProtocol.version + 1))
+        let request = try AgentProtocol.encode(AgentRequest(.watch(path: "/nowhere", requestID: nil), protocolVersion: AgentProtocol.version + 1))
         let data: Data = await withCheckedContinuation { continuation in
             service.call(request) { continuation.resume(returning: $0) }
         }

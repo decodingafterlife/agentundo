@@ -5,7 +5,7 @@ import GRDB
 public enum RestoreInitiator: String, Sendable, Codable, CaseIterable {
     /// `agentundo restore` run in a terminal, where the user answered the prompt.
     case cliTerminal = "cli_terminal"
-    /// `agentundo restore` without a terminal (a script or an agent), with `--yes` for deletions.
+    /// `agentundo restore` confirmed with `--yes` (needed without a terminal: a script or an agent).
     case cliNoTerminal = "cli"
     /// The menu-bar app, after its confirmation.
     case app

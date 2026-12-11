@@ -1,41 +1,78 @@
+import Darwin
 import Foundation
 import os
+import UndoCLI
 import UndoIPC
 
-// agentundo: CLI and Claude Code hook. An XPC client of the agent only.
-// Planned commands: watch, unwatch, list, restore, checkpoint, doctor, hook and hooks install|uninstall,
-// each an XPC request to the agent.
+// agentundo: the command-line tool and the Claude Code hook. An XPC client of the agent only:
+// everything but the hook is in UndoCLI, which tests run in-process.
 
 let logger = Logger(subsystem: RuntimeInfo.string("CFBundleIdentifier") ?? "agentundo.cli", category: "main")
 let arguments = Array(CommandLine.arguments.dropFirst())
 
-func printError(_ message: String) {
-    FileHandle.standardError.write(Data((message + "\n").utf8))
-}
-
-switch arguments.first {
-case "hook":
+if arguments.first == "hook" {
     // The hook must never block or disturb Claude Code: it always exits 0, prints nothing to stdout
-    // and finishes within 200 ms. Implemented in week 2.
+    // and finishes within 200 ms. Implemented with the hook item.
     exit(0)
-
-case "--version", "version":
-    print(RuntimeInfo.string("CFBundleShortVersionString") ?? "unknown")
-
-case "ping":
-    guard let service = RuntimeInfo.string(AgentInfoKey.machServiceName) else {
-        printError("agentundo: no agent Mach service name in Info.plist")
-        exit(1)
-    }
-    do {
-        let version = try await AgentClient(machServiceName: service).ping(timeout: .seconds(2))
-        print("agent \(version)")
-    } catch {
-        printError("agentundo: agent \(error == .timedOut ? "did not answer" : "is not reachable")")
-        exit(1)
-    }
-
-default:
-    printError("usage: agentundo version | ping")
-    exit(2)
 }
+
+/// What to say if the user presses Ctrl-C now (a long watch or restore goes on in the agent).
+let interruptNote = OSAllocatedUnfairLock<String?>(initialState: nil)
+signal(SIGINT, SIG_IGN)
+// Top-level closures are main-actor isolated, so the source must run on the main queue.
+let interrupt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+interrupt.setEventHandler {
+    let note = interruptNote.withLock { $0 }
+    FileHandle.standardError.write(Data(("\n" + (note.map { $0 + "\n" } ?? "")).utf8))
+    exit(130)
+}
+interrupt.resume()
+
+/// Reads standard input off the concurrency pool (a prompt can wait for minutes).
+let inputQueue = DispatchQueue(label: "agentundo.stdin")
+@Sendable func readInputLine() async -> String? {
+    await withCheckedContinuation { continuation in
+        inputQueue.async { continuation.resume(returning: Swift.readLine(strippingNewline: true)) }
+    }
+}
+
+/// The text of a NUL-terminated buffer, its bytes as is.
+func cString(_ buffer: [CChar]) -> String {
+    String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+}
+
+let environment = ProcessInfo.processInfo.environment
+let home: String = {
+    if let home = environment["HOME"], home.hasPrefix("/") { return home }
+    if let entry = getpwuid(getuid()), let directory = entry.pointee.pw_dir { return String(cString: directory) }
+    return "/"
+}()
+let currentDirectory: String = {
+    var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+    guard getcwd(&buffer, buffer.count) != nil else { return "/" }
+    return cString(buffer)
+}()
+let executablePath: String = {
+    var size: UInt32 = 0
+    _ = _NSGetExecutablePath(nil, &size)
+    var buffer = [CChar](repeating: 0, count: Int(size) + 1)
+    guard _NSGetExecutablePath(&buffer, &size) == 0 else { return CommandLine.arguments[0] }
+    return cString(buffer)
+}()
+
+let context = CLIContext(
+    out: { FileHandle.standardOutput.write(Data(($0 + "\n").utf8)) },
+    err: { FileHandle.standardError.write(Data($0.utf8)) },
+    readLine: readInputLine,
+    isInteractive: isatty(STDIN_FILENO) == 1 && isatty(STDERR_FILENO) == 1,
+    stderrIsTerminal: isatty(STDERR_FILENO) == 1,
+    currentDirectory: currentDirectory, home: home,
+    version: RuntimeInfo.string("CFBundleShortVersionString") ?? "unknown",
+    executablePath: executablePath, path: environment["PATH"] ?? "",
+    setInterruptNote: { note in interruptNote.withLock { $0 = note } })
+
+guard let service = RuntimeInfo.string(AgentInfoKey.machServiceName) else {
+    FileHandle.standardError.write(Data("agentundo: this copy has no agent service name in its Info.plist; run the agentundo inside AgentUndo.app\n".utf8))
+    exit(ExitCode.agentUnavailable.rawValue)
+}
+exit(await CLI.run(arguments, context: context, agent: AgentClient(machServiceName: service)))

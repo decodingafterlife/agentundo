@@ -197,6 +197,7 @@ public struct RestoreReport: Sendable, Equatable {
     public var restored: [String]
     public var notRestored: [RestoreIssue]
     public var gapNotice: GapNotice?
+    /// What to know now that the restore is done (the plan's notes were shown before it).
     public var notes: [String]
 
     public var isComplete: Bool { notRestored.isEmpty }

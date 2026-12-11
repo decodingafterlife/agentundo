@@ -118,6 +118,8 @@ public actor AgentEngine {
     private var retry: Task<Void, Never>?
     private var lastCorruption: Date?
     private var plans: [String: HeldPlan] = [:]
+    /// Watches in progress, by the request ID the client chose.
+    private var progress: [String: CopyProgress] = [:]
     private static let planLifetime: TimeInterval = 600
 
     private let hooks: EngineTestHooks
@@ -400,44 +402,49 @@ public actor AgentEngine {
         case .dismissAlert(let id):
             try await journal.dismissAlert(id)
             return .done
-        case .watch(let path):
-            let (folder, result) = try await watcher.watch(path)
-            let statuses = await watcher.statuses()
-            return .folder(Self.info(folder, statuses[folder.id]), reattached: result.snapshot?.trigger == .rescan)
-        case .unwatch(let id, let keepHistory):
+        case .watch(let path, let requestID):
+            return try await watch(path, requestID: requestID, journal: journal, watcher: watcher)
+        case .progress(let requestID):
+            return .progress(progress[requestID].map {
+                let state = $0.current
+                return ProgressInfo(phase: state.phase.rawValue, files: state.files, bytes: state.bytes,
+                                    startedAt: state.startedAt)
+            })
+        case .unwatch(let path, let keepHistory):
+            let (folder, relative) = try await resolve(path, journal: journal)
+            guard relative.isEmpty else {
+                throw AgentError.refused("\(path) is inside the watched folder \(folder.path); unwatch that folder instead")
+            }
             guard keepHistory else {
                 throw AgentError.refused("deleting a folder's history needs confirmation in the AgentUndo app")
             }
-            return .unwatched(at: try await watcher.unwatch(folder: id))
+            return .unwatched(at: try await watcher.unwatch(folder: folder.id))
         case .listFolders:
             let statuses = await watcher.statuses()
             return .folders(try await journal.folders().map { Self.info($0, statuses[$0.id]) })
-        case .timeline(let id, let since, let until, let limit):
-            guard try await journal.folder(id) != nil else { throw AgentError.notFound("folder \(id)") }
-            let snapshots = try await journal.snapshots(folder: id, since: since, until: until,
-                                                        limit: max(1, min(limit, 10_000)))
-            let labels = Dictionary(grouping: try await journal.checkpointLabels(on: snapshots.map(\.id)), by: \.snapshotID)
-            var infos: [SnapshotInfo] = []
-            for snapshot in snapshots {
-                var info = Self.info(snapshot)
-                for label in labels[snapshot.id] ?? [] {
-                    var notice: String?
-                    if let gapID = label.gapID, let gap = try await journal.gap(id: gapID) {
-                        notice = GapNotice(gap: gap, restoredSnapshot: snapshot).message
-                    }
-                    info.missedCheckpoints.append(MissedCheckpointInfo(
-                        label: label.label, sessionID: label.sessionID, requestedAt: label.requestedAt,
-                        approximate: label.approximate, gapNotice: notice))
-                }
-                infos.append(info)
+        case .timeline(let path, let since, let until, let limit):
+            let (folder, relative) = try await resolve(path, journal: journal)
+            if !relative.isEmpty { return try await run(.pathHistory(path: path, limit: limit), journal: journal,
+                                                        store: store, watcher: watcher) }
+            return .timeline(try await timeline(folder, since: since, until: until, limit: limit, journal: journal))
+        case .pathHistory(let path, let limit):
+            let (folder, relative) = try await resolve(path, journal: journal)
+            guard !relative.isEmpty else {
+                throw AgentError.refused("\(path) is the watched folder itself; use its timeline")
             }
-            return .timeline(infos)
+            let versions = try await journal.versions(of: relative, folder: folder.id, limit: max(1, min(limit, 10_000)))
+            return .pathHistory(PathHistoryInfo(
+                folderPath: folder.path, relativePath: versions.first?.entry.relativePath ?? relative,
+                versions: versions.map {
+                    PathVersionInfo(snapshotID: $0.entry.snapshotID, time: $0.time, kind: $0.entry.kind.rawValue,
+                                    size: $0.entry.size, issue: $0.entry.issue?.rawValue)
+                }))
         case .previewRestore(let request):
-            return .restorePreview(try await preview(request, watcher: watcher))
+            return .restorePreview(try await preview(request, journal: journal, watcher: watcher))
         case .confirmRestore(let confirm):
             return .restoreResult(try await confirmRestore(confirm, watcher: watcher))
         case .checkpoint(let path, let label, let sessionID, let agent):
-            let folder = try await folderContaining(path, journal: journal)
+            let (folder, _) = try await resolve(path, journal: journal)
             do { try await watcher.flush(folder: folder.id) } catch {
                 // Recorded later by the watcher; the checkpoint still marks this moment.
                 engineLog.error("changes not recorded before a checkpoint: \(String(describing: error), privacy: .public)")
@@ -455,24 +462,57 @@ public actor AgentEngine {
         }
     }
 
-    private func preview(_ request: RestoreRequest, watcher: Watcher) async throws -> RestorePreviewInfo {
-        let point: RestorePoint
-        switch (request.at, request.snapshotID) {
-        case (let date?, nil): point = .time(date)
-        case (nil, let id?): point = .snapshot(id)
-        default: throw AgentError.refused("give either a time or a snapshot to restore to")
-        }
+    private func preview(_ request: RestoreRequest, journal: Journal, watcher: Watcher) async throws
+        -> RestorePreviewInfo
+    {
         guard RestoreInitiator(rawValue: request.initiator) != nil else {
             throw AgentError.refused("unknown initiator \(request.initiator)")
         }
-        let scope: RestoreScope = request.paths.map { .paths($0) } ?? .folder
-        let plan = try await watcher.planRestore(folder: request.folderID, scope: scope, at: point,
+        guard !request.paths.isEmpty else { throw AgentError.refused("name at least one path to restore") }
+        var folder: Folder?
+        var relatives: [String] = []
+        var whole = false
+        for path in request.paths {
+            let (found, relative) = try await resolve(path, journal: journal)
+            if let folder, folder.id != found.id {
+                throw AgentError.refused("\(path) is in \(found.path), not in \(folder.path): restore one folder at a time")
+            }
+            folder = found
+            if relative.isEmpty { whole = true } else { relatives.append(relative) }
+        }
+        guard let folder else { throw AgentError.refused("name at least one path to restore") }
+        let point: RestorePoint
+        switch request.target {
+        case .time(let date):
+            point = .time(date)
+        case .snapshot(let id):
+            point = .snapshot(id)
+        case .checkpoint(let id):
+            guard let snapshot = try await journal.snapshot(id), snapshot.folderID == folder.id else {
+                throw AgentError.notFound("checkpoint \(id) in \(folder.path)")
+            }
+            guard snapshot.trigger == .checkpoint else {
+                throw AgentError.refused("snapshot \(id) is not a checkpoint (it is a \(snapshot.trigger.rawValue) snapshot); use snapshot:\(id) to restore it anyway")
+            }
+            point = .snapshot(id)
+        case .beforeRestore(let id):
+            guard let snapshot = try await journal.snapshot(id), snapshot.folderID == folder.id else {
+                throw AgentError.notFound("before-restore snapshot \(id) in \(folder.path)")
+            }
+            guard snapshot.trigger == .beforeRestore else {
+                throw AgentError.refused("snapshot \(id) is not the snapshot a restore saved first (it is a \(snapshot.trigger.rawValue) snapshot)")
+            }
+            point = .snapshot(id)
+        }
+        let scope: RestoreScope = whole ? .folder : .paths(relatives)
+        let plan = try await watcher.planRestore(folder: folder.id, scope: scope, at: point,
                                                  tier: await configuration.license().retentionTier)
         let now = configuration.clock.now()
         plans = plans.filter { now.timeIntervalSince($0.value.at) < Self.planLifetime }
         plans[plan.hash] = HeldPlan(plan: plan, at: now)
         return RestorePreviewInfo(
             planHash: plan.hash, folderPath: plan.folderPath, targetTime: plan.targetTime,
+            snapshotID: plan.targetSnapshot.id, snapshotTime: plan.targetSnapshot.createdAt,
             actions: plan.actions.map {
                 RestoreActionInfo(kind: $0.kind.rawValue, path: $0.path, details: $0.details, locked: $0.locked)
             },
@@ -499,13 +539,100 @@ public actor AgentEngine {
                                  gapNotice: report.gapNotice?.message, notes: report.notes)
     }
 
-    /// The watched folder holding `path` (the innermost, compared as its volume compares names).
-    private func folderContaining(_ path: String, journal: Journal) async throws -> Folder {
-        guard path.hasPrefix("/") else { throw AgentError.refused("\(path) is not an absolute path") }
-        guard let folder = try Folder.innermost(containing: path, in: try await journal.folders()) else {
-            throw AgentError.notFound("no watched folder contains \(path)")
+    /// The watched folder holding `path` and the path relative to it (`FolderResolver`).
+    private func resolve(_ path: String, journal: Journal) async throws -> (Folder, String) {
+        do {
+            guard let found = try await FolderResolver.resolve(path, in: try await journal.folders()) else {
+                throw AgentError.notFound("no watched folder contains \(path)")
+            }
+            return found
+        } catch FolderResolver.Problem.notAbsolute(let path) {
+            throw AgentError.refused("\(path) is not an absolute path")
+        } catch FolderResolver.Problem.parentComponent(let path) {
+            throw AgentError.refused("\(path) contains '..'; give the path without it")
         }
-        return folder
+    }
+
+    /// Checks that macOS lets the agent read the folder before the store opens it (the privacy
+    /// dialog would otherwise hold the store's queue, and every folder's captures, until answered),
+    /// then watches it. A dialog still unanswered after half a second shows as
+    /// `waiting_for_permission` in the progress.
+    private func watch(_ path: String, requestID: String?, journal: Journal, watcher: Watcher) async throws
+        -> AgentResponse
+    {
+        let tracker = CopyProgress(now: configuration.clock.now())
+        if let requestID { progress[requestID] = tracker }
+        defer { if let requestID { progress[requestID] = nil } }
+        let slow = Task {
+            try await Task.sleep(for: .milliseconds(500))
+            if tracker.current.phase == .checking { tracker.set(.waitingForPermission) }
+        }
+        let access: FolderAccess.Answer
+        do {
+            access = try await FolderAccess.check(path)
+            slow.cancel()
+        } catch StoreFiles.Problem.system(_, _, let code) where code == ENOENT {
+            slow.cancel()
+            throw WatchRefusal.notFound(path)
+        } catch StoreFiles.Problem.system(_, _, let code) where code == ENOTDIR {
+            slow.cancel()
+            throw WatchRefusal.notADirectory(path)
+        } catch {
+            slow.cancel()
+            throw error
+        }
+        tracker.set(.checking)
+        switch access {
+        case .readable: break
+        case .deniedByPrivacy:
+            throw AgentError.privacyDenied(path: path, message: FolderAccess.privacyRefusal(path, home: NSHomeDirectory()))
+        case .deniedByPermissions:
+            throw AgentError.refused("you do not have permission to read \(path), so AgentUndo cannot copy it")
+        }
+        let (folder, result) = try await watcher.watch(path, progress: tracker)
+        let statuses = await watcher.statuses()
+        let done = tracker.current
+        return .watched(WatchResultInfo(
+            folder: Self.info(folder, statuses[folder.id]), reattached: result.snapshot?.trigger == .rescan,
+            files: done.files, bytes: done.bytes,
+            seconds: max(0, configuration.clock.now().timeIntervalSince(done.startedAt))))
+    }
+
+    private func timeline(_ folder: Folder, since: Date?, until: Date?, limit: Int, journal: Journal) async throws
+        -> TimelineInfo
+    {
+        let snapshots = try await journal.snapshots(folder: folder.id, since: since, until: until,
+                                                    limit: max(1, min(limit, 10_000)))
+        let labels = Dictionary(grouping: try await journal.checkpointLabels(on: snapshots.map(\.id)), by: \.snapshotID)
+        var infos: [SnapshotInfo] = []
+        for snapshot in snapshots {
+            var info = Self.info(snapshot)
+            for label in labels[snapshot.id] ?? [] {
+                var notice: String?
+                if let gapID = label.gapID, let gap = try await journal.gap(id: gapID) {
+                    notice = GapNotice(gap: gap, restoredSnapshot: snapshot).message
+                }
+                info.missedCheckpoints.append(MissedCheckpointInfo(
+                    label: label.label, sessionID: label.sessionID, requestedAt: label.requestedAt,
+                    approximate: label.approximate, gapNotice: notice))
+            }
+            infos.append(info)
+        }
+        // Gaps overlapping the range shown: from the oldest snapshot listed (or `since`) to `until`.
+        // Only those that concern the folder: its own, and the agent's while the folder was watched
+        // (after it was added, outside the times it was not watched, which its own gaps show).
+        let lower = since ?? (snapshots.count < limit ? nil : snapshots.map(\.createdAt).min())
+        let all = try await journal.gaps()
+        let unwatched = all.filter { $0.folderID == folder.id && $0.kind == .unwatched }
+        let gaps = all.filter { gap in
+            let concerns = gap.folderID == folder.id
+                || (gap.folderID == nil && gap.endedAt > folder.addedAt
+                    && !unwatched.contains { $0.startedAt <= gap.startedAt && gap.endedAt <= $0.endedAt })
+            return concerns && (lower.map { gap.endedAt >= $0 } ?? true) && (until.map { gap.startedAt <= $0 } ?? true)
+        }
+        return TimelineInfo(folderPath: folder.path, snapshots: infos, gaps: gaps.reversed().map {
+            GapInfo(kind: $0.kind.rawValue, startedAt: $0.startedAt, endedAt: $0.endedAt)
+        })
     }
 
     private func statusInfo() async -> AgentStatusInfo {

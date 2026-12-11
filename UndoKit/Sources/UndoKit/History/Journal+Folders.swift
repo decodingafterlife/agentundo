@@ -91,6 +91,23 @@ extension Journal {
     }
 
     /// The folder's snapshots between `since` and `until` (inclusive), newest first, at most `limit`.
+    /// The recorded versions of one path (relative to the folder), newest first, with the time of
+    /// each version's snapshot.
+    public func versions(of relativePath: String, folder: FolderID, limit: Int = 200) async throws
+        -> [(entry: Entry, time: Date)]
+    {
+        try await pool.read { db in
+            let key = try Self.key(relativePath, folder: folder, db)
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT entries.*, snapshots.created_at AS snapshot_time FROM entries
+                JOIN snapshots ON snapshots.id = entries.snapshot_id
+                WHERE entries.folder_id = ? AND entries.path_key = ?
+                ORDER BY entries.snapshot_id DESC LIMIT ?
+                """, arguments: [folder, key, limit])
+            return try rows.map { (try Entry(row: $0), DatabaseTime.date($0["snapshot_time"])) }
+        }
+    }
+
     public func snapshots(folder: FolderID, since: Date? = nil, until: Date? = nil, limit: Int = 200) async throws
         -> [Snapshot]
     {

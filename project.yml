@@ -70,7 +70,10 @@ targets:
         script: '"$SRCROOT/scripts/check-release-signing.sh"'
         inputFiles:
           - $(SRCROOT)/scripts/check-release-signing.sh
-        basedOnDependencyAnalysis: false
+        # Xcode reruns a script phase when its build settings change, so an output stamp keeps the
+        # check current without running it on every build.
+        outputFiles:
+          - $(DERIVED_FILE_DIR)/release-signing-checked
     postBuildScripts:
       - name: Write agent launchd plist
         script: '"$SRCROOT/scripts/write-launch-agent-plist.sh"'
@@ -100,7 +103,10 @@ targets:
         script: '"$SRCROOT/scripts/check-release-signing.sh"'
         inputFiles:
           - $(SRCROOT)/scripts/check-release-signing.sh
-        basedOnDependencyAnalysis: false
+        # Xcode reruns a script phase when its build settings change, so an output stamp keeps the
+        # check current without running it on every build.
+        outputFiles:
+          - $(DERIVED_FILE_DIR)/release-signing-checked
 
   # Target name differs from the product name "agentundo": APFS is case-insensitive, and Xcode's
   # per-target intermediates folder "agentundo.build" would collide with the app's "AgentUndo.build".
@@ -120,6 +126,8 @@ targets:
     dependencies:
       - package: UndoKit
         product: UndoIPC
+      - package: UndoKit
+        product: UndoCLI
 
 schemes:
   AgentUndo:
