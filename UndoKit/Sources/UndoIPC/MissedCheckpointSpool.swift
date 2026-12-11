@@ -2,22 +2,27 @@ import Darwin
 import Foundation
 
 /// A checkpoint the hook could not deliver because the agent did not answer in time.
-/// Only these three fields are ever written: never a path, command or file content.
+/// Only these fields are ever written: never a command's arguments beyond the label, file names or
+/// content. `cwd` (the agent session's working directory, absolute) says which watched folder the
+/// checkpoint is for; it stays in this owner-only local file and is never sent anywhere.
 public struct MissedCheckpoint: Codable, Equatable, Sendable {
     public var sessionID: String
     public var time: Date
     public var label: String
+    public var cwd: String?
 
-    public init(sessionID: String, time: Date, label: String) {
+    public init(sessionID: String, time: Date, label: String, cwd: String? = nil) {
         self.sessionID = sessionID
         self.time = time
         self.label = label
+        self.cwd = cwd
     }
 
     enum CodingKeys: String, CodingKey {
         case sessionID = "session_id"
         case time
         case label
+        case cwd
     }
 }
 
@@ -72,10 +77,25 @@ public enum MissedCheckpointSpool {
     }
 
     /// Encodes a record as one JSON line (ending in "\n") of at most `maxRecordBytes` bytes.
-    /// An over-long session ID or label is shortened at a character boundary.
+    /// An over-long session ID is shortened at a character boundary. If the line is still too long,
+    /// the label is shortened first; if it does not fit even with an empty label, `cwd` is dropped
+    /// (never truncated: a shortened path would name another folder) and the label is shortened to
+    /// fit without it. A `cwd` that is not an absolute path is dropped.
     public static func encode(_ record: MissedCheckpoint) -> Data {
         var record = record
         record.sessionID = truncated(record.sessionID, toUTF8Bytes: maxSessionIDBytes)
+        if let cwd = record.cwd, !cwd.hasPrefix("/") { record.cwd = nil }
+        if record.cwd != nil {
+            var bare = record
+            bare.label = ""
+            if jsonLine(bare).count + 1 > maxRecordBytes { record.cwd = nil }
+        }
+        return fitted(record)
+    }
+
+    /// Shortens the label until the line fits.
+    private static func fitted(_ record: MissedCheckpoint) -> Data {
+        var record = record
         var json = jsonLine(record)
         while json.count + 1 > maxRecordBytes, !record.label.isEmpty {
             let excess = json.count + 1 - maxRecordBytes
@@ -110,7 +130,7 @@ public enum MissedCheckpointSpool {
             var container = encoder.singleValueContainer()
             try container.encode(date.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
         }
-        // Encoding three plain values cannot fail; fall back to a minimal valid line regardless.
+        // Encoding plain values cannot fail; fall back to a minimal valid line regardless.
         return (try? encoder.encode(record)) ?? Data(#"{"label":"","session_id":"","time":""}"#.utf8)
     }
 

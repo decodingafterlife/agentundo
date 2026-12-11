@@ -60,6 +60,31 @@ struct MissedCheckpointSpoolTests {
         #expect(decoded.time == time)
     }
 
+    @Test("cwd: kept when absolute; with a long label the label is shortened first; a cwd too long to fit is dropped, never cut")
+    func workingDirectory() throws {
+        func roundTrip(_ record: MissedCheckpoint) throws -> MissedCheckpoint {
+            let data = MissedCheckpointSpool.encode(record)
+            #expect(data.count <= MissedCheckpointSpool.maxRecordBytes)
+            return try MissedCheckpointSpool.decode(Data(data.dropLast()))
+        }
+        let cwd = "/Users/me/code/project/sub dir/ünï"
+        #expect(try roundTrip(MissedCheckpoint(sessionID: "s", time: time, label: "before: make", cwd: cwd))
+            == MissedCheckpoint(sessionID: "s", time: time, label: "before: make", cwd: cwd))
+        // Older records (and hooks) have no cwd.
+        #expect(try MissedCheckpointSpool.decode(Data(#"{"label":"x","session_id":"s","time":"2026-12-10T10:00:00Z"}"#.utf8)).cwd == nil)
+        #expect(try roundTrip(MissedCheckpoint(sessionID: "s", time: time, label: "x", cwd: "relative/dir")).cwd == nil)
+
+        let longLabel = "before: " + String(repeating: "rm -rf build ", count: 60)
+        let kept = try roundTrip(MissedCheckpoint(sessionID: "s", time: time, label: longLabel, cwd: cwd))
+        #expect(kept.cwd == cwd && longLabel.hasPrefix(kept.label) && kept.label.count < longLabel.count && !kept.label.isEmpty)
+
+        let longCWD = "/" + Array(repeating: "very-long-directory-name", count: 30).joined(separator: "/")
+        let dropped = try roundTrip(MissedCheckpoint(sessionID: "s", time: time, label: "before: make", cwd: longCWD))
+        #expect(dropped.cwd == nil && dropped.label == "before: make")
+        let both = try roundTrip(MissedCheckpoint(sessionID: "s", time: time, label: longLabel, cwd: longCWD))
+        #expect(both.cwd == nil && longLabel.hasPrefix(both.label) && both.label.utf8.count > 300)
+    }
+
     @Test("label newlines and quotes cannot break the line format")
     func controlCharactersAreEscaped() throws {
         let record = MissedCheckpoint(sessionID: "s\n1", time: time, label: "a\"b\nc\u{0}d")

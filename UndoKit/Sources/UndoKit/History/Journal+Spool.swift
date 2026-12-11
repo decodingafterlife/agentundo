@@ -26,9 +26,10 @@ public struct SpoolIngest: Sendable, Equatable {
 /// No snapshot is taken: by the time the spool is read, the command the checkpoint was for has
 /// usually run ("before: rm -rf dist" would capture the folder without dist). Instead the checkpoint
 /// labels the newest snapshot at or before the time it was asked for, marked approximate (changes not
-/// yet settled then are not in that snapshot), in the folders this session's recorded checkpoints
-/// are in, or every watched folder if it has none (the spool holds no path). A time inside a gap
-/// links the gap, whose notice the restore shows.
+/// yet settled then are not in that snapshot), in the watched folder containing the session's `cwd`;
+/// without a `cwd` inside a watched folder, in the folders this session's recorded checkpoints are
+/// in, or every watched folder if it has none. A time inside a gap links the gap, whose notice the
+/// restore shows.
 ///
 /// The spool is renamed to `missed-checkpoints.<uuid>.ingesting` first (atomic: hooks running
 /// meanwhile start a new spool), and the file is deleted only after the transaction commits. The
@@ -49,6 +50,15 @@ extension Journal {
             let (lines, full) = try await StoreFiles.perform { try Self.readSpoolBlocking(file) }
             let records = lines.compactMap { try? MissedCheckpointSpool.decode($0) }
             let malformed = lines.count - records.count
+            // The cwd as given and with symlinks resolved (/tmp is /private/tmp; folders are stored
+            // resolved). Only the directory itself is resolved; nothing inside it is opened.
+            let resolved: [String?] = try await StoreFiles.perform {
+                records.map { record in
+                    guard let cwd = record.cwd, cwd.hasPrefix("/"), let real = realpath(cwd, nil) else { return nil }
+                    defer { free(real) }
+                    return String(cString: real)
+                }
+            }
             let now = DatabaseTime.nanoseconds(clock.now())
             let window = Self.checkpointMatchWindow
             let result = try await pool.write { db -> SpoolIngest in
@@ -56,8 +66,9 @@ extension Journal {
                 if try Bool.fetchOne(db, sql: "SELECT EXISTS (SELECT 1 FROM meta WHERE key = ?)", arguments: [markKey]) == true {
                     return SpoolIngest()  // committed before; only the file was left
                 }
-                let watched = try Int64.fetchAll(db, sql: "SELECT id FROM folders WHERE unwatched_at IS NULL ORDER BY id")
-                for record in records {
+                let watchedFolders = try Folder.fetchAll(db, sql: "SELECT * FROM folders WHERE unwatched_at IS NULL ORDER BY id")
+                let watched = watchedFolders.map(\.id)
+                for (record, resolvedCWD) in zip(records, resolved) {
                     let time = DatabaseTime.nanoseconds(record.time)
                     let recorded = try Bool.fetchOne(db, sql: """
                         SELECT EXISTS (SELECT 1 FROM snapshots WHERE trigger = 'checkpoint' AND session_id = ?
@@ -70,9 +81,14 @@ extension Journal {
                     let sessionFolders = try Int64.fetchAll(db, sql: """
                         SELECT DISTINCT folder_id FROM snapshots WHERE session_id = ? AND folder_id IS NOT NULL ORDER BY folder_id
                         """, arguments: [record.sessionID]).filter(watched.contains)
+                    var cwdFolder: Folder?
+                    for candidate in [record.cwd, resolvedCWD].compactMap({ $0 }) where cwdFolder == nil {
+                        cwdFolder = try Folder.innermost(containing: candidate, in: watchedFolders)
+                    }
+                    let targets = cwdFolder.map { [$0.id] } ?? (sessionFolders.isEmpty ? watched : sessionFolders)
                     var placed = false
                     var gapped = false
-                    for folder in sessionFolders.isEmpty ? watched : sessionFolders {
+                    for folder in targets {
                         guard let snapshot = try Int64.fetchOne(db, sql: """
                             SELECT id FROM snapshots WHERE folder_id = ? AND created_at <= ?
                             ORDER BY created_at DESC, id DESC LIMIT 1

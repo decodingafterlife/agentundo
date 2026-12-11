@@ -2,6 +2,24 @@ import Foundation
 import GRDB
 
 /// Unwatching a folder, watching it again, and listing what was recorded.
+extension Folder {
+    /// The innermost of `folders` that is `path` or contains it, compared as each folder's volume
+    /// compares names (`PathKey`). `path` is absolute.
+    static func innermost(containing path: String, in folders: [Folder]) throws -> Folder? {
+        guard path.hasPrefix("/") else { return nil }
+        var best: (folder: Folder, length: Int)?
+        for folder in folders {
+            let folderKey = try PathKey.key(for: String(folder.path.dropFirst()), caseSensitive: folder.caseSensitive)
+            guard let pathKey = try? PathKey.key(for: String(path.dropFirst()), caseSensitive: folder.caseSensitive)
+            else { continue }
+            if pathKey == folderKey || pathKey.hasPrefix(folderKey + "/"), folderKey.count > (best?.length ?? -1) {
+                best = (folder, folderKey.count)
+            }
+        }
+        return best?.folder
+    }
+}
+
 extension Journal {
     /// Stops recording `folder` and lets its history expire: every current entry is superseded now,
     /// so the normal retention removes it all once the window has passed (the folder itself is then

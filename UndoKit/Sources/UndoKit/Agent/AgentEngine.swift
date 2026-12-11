@@ -502,17 +502,10 @@ public actor AgentEngine {
     /// The watched folder holding `path` (the innermost, compared as its volume compares names).
     private func folderContaining(_ path: String, journal: Journal) async throws -> Folder {
         guard path.hasPrefix("/") else { throw AgentError.refused("\(path) is not an absolute path") }
-        var best: (folder: Folder, length: Int)?
-        for folder in try await journal.folders() {
-            let folderKey = try PathKey.key(for: String(folder.path.dropFirst()), caseSensitive: folder.caseSensitive)
-            guard let pathKey = try? PathKey.key(for: String(path.dropFirst()), caseSensitive: folder.caseSensitive)
-            else { continue }
-            if pathKey == folderKey || pathKey.hasPrefix(folderKey + "/"), folderKey.count > (best?.length ?? -1) {
-                best = (folder, folderKey.count)
-            }
+        guard let folder = try Folder.innermost(containing: path, in: try await journal.folders()) else {
+            throw AgentError.notFound("no watched folder contains \(path)")
         }
-        guard let best else { throw AgentError.notFound("no watched folder contains \(path)") }
-        return best.folder
+        return folder
     }
 
     private func statusInfo() async -> AgentStatusInfo {

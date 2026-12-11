@@ -180,6 +180,45 @@ struct SpoolIngestTests {
         #expect(try await journal.ingestMissedCheckpoints(from: fixture.directory) == SpoolIngest())
     }
 
+    @Test("with two watched folders, the label goes on the one containing cwd; without a usable cwd the earlier rule applies")
+    func placedByWorkingDirectory() async throws {
+        let fixture = try await Fixture.make()
+        defer { fixture.remove() }
+        let journal = fixture.journal
+        // Real directories, so a cwd given through a symlink can be resolved.
+        let real = try #require(realpath(fixture.directory.path, nil).map { defer { free($0) }; return String(cString: $0) })
+        for name in ["app", "lib", "app/src", "other"] {
+            try FileManager.default.createDirectory(atPath: real + "/" + name, withIntermediateDirectories: false)
+        }
+        #expect(symlink(real + "/lib", real + "/lib-link") == 0)
+        let app = try await journal.addFolder(path: real + "/app", caseSensitive: false)
+        let lib = try await journal.addFolder(path: real + "/lib", caseSensitive: false)
+        let appBase = try await journal.record(SnapshotDraft(folderID: app.id, trigger: .baseline, entries: [file("a", "s/1/a")]))
+        let libBase = try await journal.record(SnapshotDraft(folderID: lib.id, trigger: .baseline, entries: [file("l", "s/2/l")]))
+        // Session "s" has a recorded checkpoint in app only.
+        fixture.clock.advance(by: 1)
+        let appCheckpoint = try await journal.record(SnapshotDraft(folderID: app.id, trigger: .checkpoint, label: "Bash: ls",
+                                                                   sessionID: "s", entries: []))
+        fixture.clock.advance(by: 120)
+        let asked = fixture.clock.now()
+        let spool = MissedCheckpointSpool.self
+        for (label, cwd) in [("in lib", real + "/lib"), ("in app/src, other case", real + "/APP/src"),
+                             ("through a symlink", real + "/lib-link"), ("outside", real + "/other"),
+                             ("no cwd", nil as String?)] {
+            #expect(spool.append(MissedCheckpoint(sessionID: "s", time: asked, label: label, cwd: cwd),
+                                 directory: fixture.directory) == .appended)
+        }
+        fixture.clock.advance(by: 60)
+        let result = try await journal.ingestMissedCheckpoints(from: fixture.directory)
+        #expect(result.recorded == 5 && result.labels == 5)
+        let onApp = try await journal.checkpointLabels(on: [appBase.id, appCheckpoint.id]).map(\.label)
+        let onLib = try await journal.checkpointLabels(on: [libBase.id]).map(\.label)
+        #expect(Set(onLib) == ["in lib", "through a symlink"])
+        // Inside app, and the fallback (the session's folder) for a cwd outside both or none.
+        #expect(Set(onApp) == ["in app/src, other case", "outside", "no cwd"])
+        #expect(try await journal.checkpointLabels(on: [appCheckpoint.id]).count == 3)  // the newest snapshot before the time
+    }
+
     @Test("without a known session every watched folder is labelled; a time in a gap links it; a time before anything is unplaced")
     func gapsAndFolders() async throws {
         let fixture = try await Fixture.make()

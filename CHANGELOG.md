@@ -52,4 +52,5 @@
   so clearly. Unwatching keeps a folder's history until it expires; watching the same folder again
   before then reattaches it. A checkpoint the hook could not deliver becomes an approximate label
   on the newest snapshot from before it was asked for, so restoring to it brings back what the
-  command then changed.
+  command then changed. Spooled checkpoints carry the session's working directory, so the label
+  goes on the watched folder it was for.
