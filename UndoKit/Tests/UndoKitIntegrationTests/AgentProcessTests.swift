@@ -16,9 +16,16 @@ private final class EngineProcess: @unchecked Sendable {
         process.executableURL = URL(fileURLWithPath: try helperPath())
         process.arguments = arguments
         process.standardOutput = pipe
-        pipe.fileHandleForReading.readabilityHandler = { [queue] handle in
+        // At end of file the handler is called again and again with no data (measured: 2 million
+        // calls in 2 s, a whole core) until it is removed. Removed there, and the object is not kept
+        // alive by its own handler.
+        pipe.fileHandleForReading.readabilityHandler = { [weak self, queue] handle in
             let data = handle.availableData
-            queue.async { self.output += String(decoding: data, as: UTF8.self) }
+            guard !data.isEmpty else {
+                handle.readabilityHandler = nil
+                return
+            }
+            queue.async { self?.output += String(decoding: data, as: UTF8.self) }
         }
         try process.run()
     }
@@ -107,7 +114,16 @@ struct AgentProcessTests {
         let engine = try EngineProcess([fixture.locations.root.path, folders.joined(separator: "|"), "engine"])
         defer { engine.kill9() }
         try await engine.waitFor("RUNNING")
-        try await Task.sleep(for: .seconds(3))  // baselines and the startup rescans settle
+        // At rest means after the startup work: the captures that follow each baseline (the
+        // baseline's own clones show up as FSEvents) take longer on a slow runner. Wait until a
+        // 2 s window is within budget, for at most a minute.
+        var quiet = false
+        for _ in 0..<30 where !quiet {
+            let start = try engine.cpuSeconds()
+            try await Task.sleep(for: .seconds(2))
+            quiet = try engine.cpuSeconds() - start < 0.002 * timingSlack
+        }
+        #expect(quiet, "the engine never came to rest within a minute")
         let before = try engine.cpuSeconds()
         try await Task.sleep(for: .seconds(10))
         let used = try engine.cpuSeconds() - before

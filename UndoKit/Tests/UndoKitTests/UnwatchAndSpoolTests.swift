@@ -186,7 +186,7 @@ struct SpoolIngestTests {
         defer { fixture.remove() }
         let journal = fixture.journal
         // Real directories, so a cwd given through a symlink can be resolved.
-        let real = try #require(realpath(fixture.directory.path, nil).map { defer { free($0) }; return String(cString: $0) })
+        let real = try #require(resolvedPath(fixture.directory.path))
         for name in ["app", "lib", "app/src", "other"] {
             try FileManager.default.createDirectory(atPath: real + "/" + name, withIntermediateDirectories: false)
         }
@@ -269,4 +269,12 @@ struct SpoolIngestTests {
         try line.write(to: fixture.directory.appendingPathComponent("missed-checkpoints.\(UUID().uuidString).ingesting"))
         #expect(try await journal.ingestMissedCheckpoints(from: fixture.directory).recorded == 1)
     }
+}
+
+/// `realpath(3)`, outside test macros: Swift 6.2 and 6.3 cannot expand a multi-statement closure
+/// with `$0` inside `#require`.
+private func resolvedPath(_ path: String) -> String? {
+    guard let real = realpath(path, nil) else { return nil }
+    defer { free(real) }
+    return String(cString: real)
 }

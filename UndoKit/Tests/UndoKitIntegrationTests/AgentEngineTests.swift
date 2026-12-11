@@ -237,7 +237,7 @@ struct AgentEngineTests {
         let startup = try await HistoryStartup.open(locations: locations, clock: SystemWallClock())
         var info = stat()
         #expect(stat(watched.path, &info) == 0)
-        let path = try #require(realpath(watched.path, nil).map { defer { free($0) }; return String(cString: $0) })
+        let path = try #require(resolvedPath(watched.path))
         let folder = try await startup.journal.addFolder(path: path, caseSensitive: false, rootInode: UInt64(info.st_ino))
         try await startup.journal.close()
 
@@ -389,4 +389,12 @@ struct AgentEngineTests {
         #expect(try await journal.gaps().isEmpty)
         await engine.stop()
     }
+}
+
+/// `realpath(3)`, outside test macros: Swift 6.2 and 6.3 cannot expand a multi-statement closure
+/// with `$0` inside `#require`.
+private func resolvedPath(_ path: String) -> String? {
+    guard let real = realpath(path, nil) else { return nil }
+    defer { free(real) }
+    return String(cString: real)
 }
