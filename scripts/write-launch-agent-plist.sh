@@ -12,6 +12,11 @@ $pb -c "Add :BundleProgram string Contents/MacOS/$AGENT_EXECUTABLE_NAME" "$out"
 # Always running from login, restarted if it exits, so the hook never waits for a cold start.
 $pb -c "Add :RunAtLoad bool true" "$out"
 $pb -c "Add :KeepAlive bool true" "$out"
+# On SIGTERM the agent records pending changes and a clean stop (a watchdog ends it after 15 s);
+# launchd sends SIGKILL only after this many seconds.
+$pb -c "Add :ExitTimeOut integer 20" "$out"
+# Not Background: background jobs get throttled disk I/O and CPU, which would delay recording.
+$pb -c "Add :ProcessType string Standard" "$out"
 $pb -c "Add :MachServices dict" "$out"
 $pb -c "Add :MachServices:$AGENT_MACH_SERVICE bool true" "$out"
 $pb -c "Add :AssociatedBundleIdentifiers array" "$out"

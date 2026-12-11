@@ -54,3 +54,7 @@
   on the newest snapshot from before it was asked for, so restoring to it brings back what the
   command then changed. Spooled checkpoints carry the session's working directory, so the label
   goes on the watched folder it was for.
+- The agent runs the engine: it stops cleanly on logout or shutdown, records pending changes
+  before sleep, and is listed as AgentUndo in Login Items. Developer scripts install the Debug
+  build in ~/Applications and register it, uninstall it (optionally forgetting privacy answers or
+  deleting the data folder), and measure the agent at rest.
