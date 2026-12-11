@@ -12,6 +12,9 @@
 //                     and stop at <stop>: before-snapshot (once the current state is saved),
 //                     step-<k> (after the k-th change to the folder), before-record (after every
 //                     change, before the result is recorded)
+//   cleanup:<seconds since 1970>
+//                     with the clock at that time, run cleanup (Pro window) on the existing history
+//                     and stop once it is pruned, before any copy is deleted
 // Prints "STOPPED" (and flushes) when it reaches the point; "DONE" if it never did.
 import Darwin
 import Foundation
@@ -21,6 +24,12 @@ let arguments = CommandLine.arguments
 guard arguments.count == 4 else {
     FileHandle.standardError.write(Data("usage: UndoKillTestHelper <data> <folder> <point>\n".utf8))
     exit(64)
+}
+
+/// A clock stopped at a given time, for cleanup with old history.
+struct FixedClock: WallClock {
+    let date: Date
+    func now() -> Date { date }
 }
 
 /// Says where it stopped, then never returns: the test kills the process here.
@@ -55,6 +64,15 @@ if point.hasPrefix("copies:"), let count = Int(point.dropFirst("copies:".count))
         FileHandle.standardError.write(Data("unknown restore stop \(stop)\n".utf8))
         exit(64)
     }
+} else if point.hasPrefix("cleanup:") {
+    guard let seconds = Double(point.dropFirst("cleanup:".count)) else { exit(64) }
+    hooks.afterPrune = { stopHere() }
+    let clock = FixedClock(date: Date(timeIntervalSince1970: seconds))
+    let startup = try await HistoryStartup.open(locations: locations, clock: clock)
+    let store = try await SnapshotStore.open(journal: startup.journal, locations: locations, hooks: hooks)
+    _ = try await store.cleanup(license: .confirmed(.pro))
+    FileHandle.standardOutput.write(Data("DONE\n".utf8))
+    exit(0)
 } else if point.hasPrefix("capture:") {
     let prefix = String(point.dropFirst("capture:".count))
     watcherHooks.beforeCapture = { paths in if paths.contains(where: { $0.hasPrefix(prefix) }) { stopHere() } }

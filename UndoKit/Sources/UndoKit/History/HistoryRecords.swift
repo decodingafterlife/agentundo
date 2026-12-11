@@ -329,6 +329,9 @@ public enum AlertKind: String, Sendable, Equatable, CaseIterable {
     case restoreInterrupted = "restore_interrupted"
     /// A restore finished, but some paths were skipped or failed.
     case restoreIncomplete = "restore_incomplete"
+    /// The store's volume has under 2 GB free (raised whenever it is seen, even if cleanup frees
+    /// nothing).
+    case diskLow = "disk_low"
 }
 
 public struct Alert: Sendable, Equatable {
@@ -374,8 +377,8 @@ public struct StoreReport: Sendable, Equatable {
     public var keptReferencedCopies: [String] = []
     /// Snapshot directories (store-relative) that entries refer to but that are missing.
     public var missingDirectories: [String] = []
-    /// Individual copies (stored paths) found missing by the per-file check, which runs right after
-    /// a recovery (otherwise in the daily cleanup batches).
+    /// Individual copies (stored paths) found missing or damaged by the per-copy check, which runs
+    /// right after a recovery (and in every daily cleanup).
     public var missingCopies: [String] = []
     /// Entries newly flagged `missing_copy`, for missing directories and missing copies.
     public var entriesMarkedMissing: Int = 0

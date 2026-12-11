@@ -109,7 +109,15 @@ extension SnapshotStore {
     private func runRestore(_ previewed: RestorePlan, confirmation: RestoreConfirmation, tier: LicenseTier) async throws
         -> RestoreReport
     {
-        let plan = try await makePlan(folder: previewed.folderID, scope: previewed.scope, point: previewed.point, tier: tier)
+        let plan: RestorePlan
+        do {
+            plan = try await makePlan(folder: previewed.folderID, scope: previewed.scope, point: previewed.point, tier: tier)
+        } catch let problem as RestoreProblem {
+            // The history the preview showed is gone (cleanup pruned it) or no longer says the same:
+            // the user reviews again rather than getting a different restore.
+            restoreLog.notice("restore re-plan failed: \(problem.description, privacy: .private)")
+            throw RestoreProblem.planChanged
+        }
         guard plan.hash == confirmation.planHash, plan.hash == previewed.hash else { throw RestoreProblem.planChanged }
         if plan.deletions > 0 && !confirmation.allowDeletes { throw RestoreProblem.deletionsNotConfirmed(plan.deletions) }
         let folder = try await folder(plan.folderID)

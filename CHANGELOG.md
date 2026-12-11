@@ -38,3 +38,9 @@
   attributes and ACLs; names keep their exact bytes; ignored paths and symlinked folders are never
   touched. Anything that cannot be restored is reported with the reason, and a restore interrupted by
   a crash is cleaned up and reported at the next start.
+- Cleanup: history older than the restore window (7 days Free, 30 days Pro) is removed daily, and
+  store copies no remaining version uses are deleted; the latest version of every file is always
+  kept. Without a license key the Free window applies; with a key that cannot be checked, the Pro
+  window is kept. Every stored copy is checked daily and missing or damaged ones are reported. A
+  checked backup of the history follows each cleanup, the history's full integrity check runs
+  weekly, and low disk space (under 2 GB) is always reported.

@@ -129,7 +129,7 @@ enum HistorySchema {
               target_snapshot_id INTEGER NOT NULL,
               target_time INTEGER NOT NULL,
               before_snapshot_id INTEGER,
-              initiator TEXT NOT NULL CHECK (initiator IN ('cli_terminal', 'cli', 'app')),
+              initiator TEXT NOT NULL CHECK (initiator IN ('cli_terminal', 'cli', 'app', 'mcp')),
               started_at INTEGER NOT NULL,
               directories TEXT NOT NULL
             ) STRICT;

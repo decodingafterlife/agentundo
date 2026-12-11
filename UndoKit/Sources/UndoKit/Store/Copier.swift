@@ -21,6 +21,8 @@ package struct StoreTestHooks: Sendable {
     package var restoreError: (@Sendable (_ relativePath: String) -> Int32?)?
     /// Restore: called after every change, before the "restore" snapshot is recorded.
     package var beforeRestoreRecord: (@Sendable () -> Void)?
+    /// Cleanup: called once old history is pruned, before any copy is deleted.
+    package var afterPrune: (@Sendable () -> Void)?
 
     package init(cloneError: (@Sendable (String) -> Int32?)? = nil, isDataless: (@Sendable (String) -> Bool)? = nil,
                  afterCopy: (@Sendable (Int) -> Void)? = nil, afterPublish: (@Sendable () -> Void)? = nil,
@@ -36,6 +38,12 @@ package struct StoreTestHooks: Sendable {
         self.afterRestoreStep = afterRestoreStep
         self.restoreError = restoreError
         self.beforeRestoreRecord = beforeRestoreRecord
+    }
+
+    /// Hooks with only `afterPrune` set.
+    package init(afterPrune: @escaping @Sendable () -> Void) {
+        self.init()
+        self.afterPrune = afterPrune
     }
 }
 
