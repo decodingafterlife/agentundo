@@ -34,7 +34,7 @@ private func makePrivateParent() throws -> URL {
     return url
 }
 
-@Suite("Temporary APFS volume", .temporaryAPFSVolume)
+@Suite("Temporary APFS volume", .temporaryAPFSVolume, .timeLimit(.minutes(5)))
 struct TemporaryAPFSVolumeTests {
     @Test("the volume is a writable APFS volume separate from the temp directory")
     func isSeparateAPFSVolume() throws {
@@ -105,7 +105,7 @@ struct TemporaryAPFSVolumeTests {
     }
 }
 
-@Suite("Temporary APFS volume lifecycle")
+@Suite("Temporary APFS volume lifecycle", .timeLimit(.minutes(5)))
 struct TemporaryAPFSVolumeLifecycleTests {
     @Test("destroy detaches the image and deletes its folder")
     func destroyRemovesEverything() async throws {

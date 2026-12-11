@@ -23,7 +23,7 @@ private struct Fingerprint: Equatable {
     }
 }
 
-@Suite("Removing locked store copies", .temporaryAPFSVolume)
+@Suite("Removing locked store copies", .temporaryAPFSVolume, .timeLimit(.minutes(5)))
 struct StoreRemovalTests {
     /// A watched folder whose `real.txt` is `uchg` with a "deny delete" ACL, linked to from two
     /// symlinks (absolute and relative), and a read-only folder holding a file whose ACL denies delete.

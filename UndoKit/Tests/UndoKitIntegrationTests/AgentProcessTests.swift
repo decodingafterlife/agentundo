@@ -68,7 +68,7 @@ private final class EngineProcess: @unchecked Sendable {
     func kill9() { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }
 }
 
-@Suite("Agent process", .exclusiveTestWork)
+@Suite("Agent process", .exclusiveTestWork, .timeLimit(.minutes(5)))
 struct AgentProcessTests {
     @Test("SIGTERM records pending changes and a clean stop well within launchd's limit; the next start records a 'stopped' gap")
     func sigterm() async throws {

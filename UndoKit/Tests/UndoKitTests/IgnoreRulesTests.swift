@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import UndoKit
 
-@Suite("Ignore rules")
+@Suite("Ignore rules", .timeLimit(.minutes(5)))
 struct IgnoreRulesTests {
     struct Case: Sendable, CustomTestStringConvertible {
         var rules: String

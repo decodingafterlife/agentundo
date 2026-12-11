@@ -65,7 +65,7 @@ func runAndKill(_ arguments: [String],
     }
 }
 
-@Suite("Snapshot store killed with SIGKILL", .temporaryAPFSVolume)
+@Suite("Snapshot store killed with SIGKILL", .temporaryAPFSVolume, .timeLimit(.minutes(5)))
 struct SnapshotKillTests {
     @Test("an agent killed while copying or after publishing leaves no trace once restarted",
           arguments: ["copies:50", "published"])

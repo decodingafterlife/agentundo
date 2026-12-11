@@ -79,7 +79,7 @@ private func file(_ path: String) -> EntryDraft {
     EntryDraft(relativePath: path, kind: .file, storedPath: "copies/\(UUID().uuidString)")
 }
 
-@Suite("Opening the history: newer versions, other files, backups and recovery")
+@Suite("Opening the history: newer versions, other files, backups and recovery", .timeLimit(.minutes(5)))
 struct HistoryStartupTests {
     @Test("a database migrated by a newer build is refused before anything is written")
     func newerVersionRefused() async throws {
@@ -295,7 +295,7 @@ struct HistoryStartupTests {
     }
 }
 
-@Suite("Store file removal")
+@Suite("Store file removal", .timeLimit(.minutes(5)))
 struct StoreFileRemovalTests {
     @Test("removing an interrupted snapshot's tree deletes symlinks as links and never follows them")
     func removeTreeDoesNotFollowSymlinks() throws {

@@ -87,19 +87,19 @@ private func checkKeysAgreeWithAPFS(caseSensitive: Bool) throws {
     }
 }
 
-@Suite("Path keys agree with case-insensitive APFS", .temporaryAPFSVolume)
+@Suite("Path keys agree with case-insensitive APFS", .temporaryAPFSVolume, .timeLimit(.minutes(5)))
 struct PathKeyCaseInsensitiveAPFSTests {
     @Test("two names get the same key exactly when the volume treats them as one")
     func keysAgree() throws { try checkKeysAgreeWithAPFS(caseSensitive: false) }
 }
 
-@Suite("Path keys agree with case-sensitive APFS", .temporaryAPFSVolume(caseSensitive: true))
+@Suite("Path keys agree with case-sensitive APFS", .temporaryAPFSVolume(caseSensitive: true), .timeLimit(.minutes(5)))
 struct PathKeyCaseSensitiveAPFSTests {
     @Test("two names get the same key exactly when the volume treats them as one")
     func keysAgree() throws { try checkKeysAgreeWithAPFS(caseSensitive: true) }
 }
 
-@Suite("History with real copies", .temporaryAPFSVolume)
+@Suite("History with real copies", .temporaryAPFSVolume, .timeLimit(.minutes(5)))
 struct HistoryCopyTests {
     @Test("a name's exact form survives history, the store and a restore")
     func exactNameSurvives() async throws {

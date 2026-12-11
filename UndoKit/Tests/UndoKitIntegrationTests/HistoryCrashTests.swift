@@ -110,7 +110,7 @@ private func expectConsistent(_ journal: Journal, _ fixture: CrashFixture,
     #expect(try await journal.pendingDeletions().isEmpty, sourceLocation: sourceLocation)
 }
 
-@Suite("History and store after a crash", .temporaryAPFSVolume)
+@Suite("History and store after a crash", .temporaryAPFSVolume, .timeLimit(.minutes(5)))
 struct HistoryCrashTests {
     @Test("a snapshot interrupted at any step leaves no trace; a recorded one is complete", arguments: CrashFixture.Step.allCases)
     func crashWhileWritingSnapshot(step: CrashFixture.Step) async throws {

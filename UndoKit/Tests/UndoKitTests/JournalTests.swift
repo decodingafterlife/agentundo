@@ -42,7 +42,7 @@ private func dir(_ path: String, movedFrom: String? = nil) -> EntryDraft {
     EntryDraft(relativePath: path, kind: .dir, movedFrom: movedFrom)
 }
 
-@Suite("History database")
+@Suite("History database", .timeLimit(.minutes(5)))
 struct JournalTests {
     @Test("WAL, full sync with barrier flushes, foreign keys and our application id")
     func databaseSettings() async throws {

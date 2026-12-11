@@ -47,7 +47,7 @@ final class RecordingWork: MaintenanceWork {
     func raiseDiskLow(freeBytes: Int64) async throws { record("disk_low") }
 }
 
-@Suite("Maintenance schedule")
+@Suite("Maintenance schedule", .timeLimit(.minutes(5)))
 struct MaintenanceSchedulerTests {
     private struct Setup {
         let clock = TestWallClock()

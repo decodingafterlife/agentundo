@@ -4,7 +4,7 @@ import Testing
 @testable import UndoKit
 import UndoTestSupport
 
-@Suite("Restore killed with SIGKILL", .temporaryAPFSVolume)
+@Suite("Restore killed with SIGKILL", .temporaryAPFSVolume, .timeLimit(.minutes(5)))
 struct RestoreKillTests {
     /// The order of changes is: a.txt, b.txt (created), dir/c.txt, k (folder swapped for a file),
     /// then the deletions new.txt, newdir/x.txt, newdir. Step 4 stops right after the swap, with

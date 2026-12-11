@@ -41,7 +41,7 @@ private func file(_ path: String, _ stored: String) -> EntryDraft {
     EntryDraft(relativePath: path, kind: .file, storedPath: stored)
 }
 
-@Suite("Gap kinds")
+@Suite("Gap kinds", .timeLimit(.minutes(5)))
 struct GapKindTests {
     @Test("a start after a recovery records a 'recovered' gap from the restored history's last sign of life")
     func recoveredGap() async throws {
@@ -70,7 +70,7 @@ struct GapKindTests {
     }
 }
 
-@Suite("Unwatching keeps the history until it expires")
+@Suite("Unwatching keeps the history until it expires", .timeLimit(.minutes(5)))
 struct UnwatchTests {
     @Test("unwatch supersedes every current entry, leaves the folder list, and reattaching makes them current again")
     func unwatchAndReattach() async throws {
@@ -136,7 +136,7 @@ struct UnwatchTests {
     }
 }
 
-@Suite("Missed-checkpoint spool ingest")
+@Suite("Missed-checkpoint spool ingest", .timeLimit(.minutes(5)))
 struct SpoolIngestTests {
     @Test("a missed checkpoint labels the newest snapshot at or before its time, takes no snapshot, and skips duplicates and bad lines")
     func ingest() async throws {

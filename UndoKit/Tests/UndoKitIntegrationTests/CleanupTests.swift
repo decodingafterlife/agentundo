@@ -26,7 +26,7 @@ extension StoreFixture {
     }
 }
 
-@Suite("Cleanup", .temporaryAPFSVolume(sizeMegabytes: 300))
+@Suite("Cleanup", .temporaryAPFSVolume(sizeMegabytes: 300), .timeLimit(.minutes(5)))
 struct CleanupTests {
     @Test("Rule 2: after 31 days on Pro, old copies are gone, the latest copy of every file is kept and restorable")
     func rule2_proAfter31Days() async throws {
@@ -257,7 +257,7 @@ extension StoreFixture {
     }
 }
 
-@Suite("Cleanup killed with SIGKILL", .temporaryAPFSVolume)
+@Suite("Cleanup killed with SIGKILL", .temporaryAPFSVolume, .timeLimit(.minutes(5)))
 struct CleanupKillTests {
     @Test("an agent killed after pruning, before deleting copies: the next start deletes them and keeps every latest copy")
     func killedAfterPrune() async throws {
@@ -293,7 +293,7 @@ struct CleanupKillTests {
     }
 }
 
-@Suite("Cleanup timing", .temporaryAPFSVolume(sizeMegabytes: 600))
+@Suite("Cleanup timing", .temporaryAPFSVolume(sizeMegabytes: 600), .timeLimit(.minutes(5)))
 struct CleanupTimingTests {
     @Test("checking 20,000 copies (existence, kind and size) takes well under a second")
     func copyCheckTiming() async throws {

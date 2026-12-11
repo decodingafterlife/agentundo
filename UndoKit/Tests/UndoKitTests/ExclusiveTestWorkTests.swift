@@ -3,7 +3,7 @@ import os
 import Testing
 import UndoTestSupport
 
-@Suite("Test gate")
+@Suite("Test gate", .timeLimit(.minutes(5)))
 struct ExclusiveTestWorkTests {
     @Test("outside the gate nothing holds it; inside, nested sections and child tasks run at once")
     func reentrant() async throws {

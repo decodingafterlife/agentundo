@@ -4,7 +4,7 @@ import UndoIPC
 @testable import UndoKit
 @testable import UndoTestSupport
 
-@Suite("Engine locations")
+@Suite("Engine locations", .timeLimit(.minutes(5)))
 struct EngineLocationsTests {
     @Test("init(root:) lays out store, database and spool under one directory")
     func layout() {
@@ -24,7 +24,7 @@ struct EngineLocationsTests {
     }
 }
 
-@Suite("Test wall clock")
+@Suite("Test wall clock", .timeLimit(.minutes(5)))
 struct TestWallClockTests {
     @Test func startsWhereToldAndOnlyMovesWhenAdvanced() {
         let start = Date(timeIntervalSince1970: 1_000)
@@ -42,7 +42,7 @@ struct TestWallClockTests {
     }
 }
 
-@Suite("Stale test image selection")
+@Suite("Stale test image selection", .timeLimit(.minutes(5)))
 struct StaleImageSelectionTests {
     private let root = "/private/var/folders/xx/T"
     private let uuid = "6F9619FF-8B86-D011-B42D-00C04FC964FF"
@@ -98,7 +98,7 @@ struct StaleImageSelectionTests {
     }
 }
 
-@Suite("hdiutil wrapper")
+@Suite("hdiutil wrapper", .timeLimit(.minutes(5)))
 struct HdiutilWrapperTests {
     private struct FakeFailure: Error {}
 
@@ -234,7 +234,7 @@ private final class FakeDiskSystem {
     }
 }
 
-@Suite("Detaching test images")
+@Suite("Detaching test images", .timeLimit(.minutes(5)))
 struct DetachTests {
     @Test("the detach target is the image's whole disk, not a partition or the mount point")
     func targetIsWholeDisk() {
@@ -359,7 +359,7 @@ struct DetachTests {
     }
 }
 
-@Suite("Stale image cleanup when hdiutil fails")
+@Suite("Stale image cleanup when hdiutil fails", .timeLimit(.minutes(5)))
 struct StaleImageCleanupFailureTests {
     private struct FakeFailure: Error {}
 

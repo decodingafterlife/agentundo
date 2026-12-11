@@ -49,7 +49,7 @@ private final class SilentService: NSObject, AgentXPCProtocol {
     func ping(withReply reply: @escaping @Sendable (String) -> Void)
 }
 
-@Suite("Agent XPC")
+@Suite("Agent XPC", .timeLimit(.minutes(5)))
 struct AgentXPCTests {
     @Test("ping round-trips through the agent service")
     func pingRoundTrip() async throws {
@@ -134,7 +134,7 @@ struct AgentXPCTests {
     }
 }
 
-@Suite("Client code-signing requirement")
+@Suite("Client code-signing requirement", .timeLimit(.minutes(5)))
 struct ClientRequirementTests {
     private let valid = #"anchor apple generic and certificate leaf[subject.OU] = "ABCDE12345" and (identifier "io.github.decodingafterlife.agentundo" or identifier "io.github.decodingafterlife.agentundo.cli")"#
 

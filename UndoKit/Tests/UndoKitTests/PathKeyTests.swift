@@ -23,7 +23,7 @@ let apfsNamePairs: [(a: String, b: String, sameInsensitive: Bool, sameSensitive:
     ("a", "b", false, false),
 ]
 
-@Suite("Path keys")
+@Suite("Path keys", .timeLimit(.minutes(5)))
 struct PathKeyTests {
     @Test("keys match how APFS compares names", arguments: [false, true])
     func keysMatchAPFS(caseSensitive: Bool) throws {

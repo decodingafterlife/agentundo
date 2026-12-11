@@ -96,7 +96,7 @@ extension StoreFixture {
     }
 }
 
-@Suite("Restore", .temporaryAPFSVolume(sizeMegabytes: 300))
+@Suite("Restore", .temporaryAPFSVolume(sizeMegabytes: 300), .timeLimit(.minutes(5)))
 struct RestoreTests {
     @Test("an edited file gets back its bytes, mode, flags, dates (ns), xattrs and ACL; the restore can be undone")
     func editedFile() async throws {
@@ -621,7 +621,7 @@ final class Locked<Value: Sendable>: Sendable {
     }
 }
 
-@Suite("Restore with the watcher running", .temporaryAPFSVolume(sizeMegabytes: 300))
+@Suite("Restore with the watcher running", .temporaryAPFSVolume(sizeMegabytes: 300), .timeLimit(.minutes(5)))
 struct RestoreWatcherTests {
     /// Starts a watcher on real FSEvents and waits until the baseline and its rescan are absorbed.
     private func watching(_ fixture: StoreFixture, timing: WatchTiming = fastTiming) async throws -> (Watcher, Folder) {

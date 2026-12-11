@@ -11,7 +11,7 @@ private func makeJournal() async throws -> (Journal, TestWallClock, URL) {
     return (try await Journal.open(at: directory.appendingPathComponent("history.sqlite"), clock: clock), clock, directory)
 }
 
-@Suite("Gaps while the agent is not running")
+@Suite("Gaps while the agent is not running", .timeLimit(.minutes(5)))
 struct GapTests {
     @Test("the first start records no gap")
     func firstStart() async throws {

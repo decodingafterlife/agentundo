@@ -32,7 +32,7 @@ private func mode(of path: URL) -> mode_t {
     return info.st_mode & 0o777
 }
 
-@Suite("Missed-checkpoint spool")
+@Suite("Missed-checkpoint spool", .timeLimit(.minutes(5)))
 struct MissedCheckpointSpoolTests {
     private let time = Date(timeIntervalSince1970: 1_796_000_000.25)  // exact in binary and in milliseconds
 

@@ -19,7 +19,7 @@ private func batch(caseSensitive: Bool = false, replaying: Bool = false) throws 
                timing: timing, replaying: replaying)
 }
 
-@Suite("Collecting watcher events")
+@Suite("Collecting watcher events", .timeLimit(.minutes(5)))
 struct WatchBatchTests {
     @Test("changes are recorded once no event came for the quiet time")
     func settles() throws {

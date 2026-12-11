@@ -5,7 +5,7 @@ import Testing
 
 /// The planner on its own, with metadata a test user cannot create on disk (system locks, items of
 /// another owner): it is pure, so the state at the target time and the disk are given directly.
-@Suite("Restore planner")
+@Suite("Restore planner", .timeLimit(.minutes(5)))
 struct RestorePlannerTests {
     private static let user = geteuid()
     private static let otherUser: uid_t = user == 501 ? 502 : 501

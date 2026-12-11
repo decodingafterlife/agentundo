@@ -4,7 +4,7 @@ import Testing
 @testable import UndoKit
 import UndoTestSupport
 
-@Suite("History database corruption", .temporaryAPFSVolume)
+@Suite("History database corruption", .temporaryAPFSVolume, .timeLimit(.minutes(5)))
 struct HistoryCorruptionTests {
     @Test("garbage in the middle of the database: damage reported, backup restored, store untouched, damaged file kept")
     func garbageInTheMiddle() async throws {

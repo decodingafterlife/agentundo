@@ -29,7 +29,7 @@ private func percentile(_ values: [Double], _ p: Double) -> Double {
 /// over 50 agent sessions. The database sits in a temporary directory on the startup disk, like the
 /// production one: no clones are needed, and on a disk image every commit's barrier flush becomes a
 /// full flush of the image file (10 ms instead of 0.4 ms), which would only measure the image.
-@Suite("History at scale")
+@Suite("History at scale", .timeLimit(.minutes(5)))
 struct HistoryScaleTests {
     static let snapshotCount = 1000
     static let changesPerSnapshot = 90

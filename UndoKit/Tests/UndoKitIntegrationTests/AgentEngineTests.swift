@@ -52,7 +52,7 @@ private final class EngineListener: NSObject, NSXPCListenerDelegate, @unchecked 
     deinit { listener.invalidate() }
 }
 
-@Suite("Agent engine", .temporaryAPFSVolume(sizeMegabytes: 300))
+@Suite("Agent engine", .temporaryAPFSVolume(sizeMegabytes: 300), .timeLimit(.minutes(5)))
 struct AgentEngineTests {
     @Test("startup ingests the spool and records the gap; watch, checkpoint and restore go through XPC; a clean stop leaves a 'stopped' gap")
     func lifecycleOverXPC() async throws {

@@ -5,7 +5,7 @@ import Testing
 @testable import UndoKit
 import UndoTestSupport
 
-@Suite("Snapshot store", .temporaryAPFSVolume(sizeMegabytes: 300))
+@Suite("Snapshot store", .temporaryAPFSVolume(sizeMegabytes: 300), .timeLimit(.minutes(5)))
 struct SnapshotStoreTests {
     // MARK: Baseline
 
@@ -532,7 +532,7 @@ struct SnapshotStoreTests {
     }
 }
 
-@Suite("Snapshot store on a case-sensitive volume", .temporaryAPFSVolume(caseSensitive: true))
+@Suite("Snapshot store on a case-sensitive volume", .temporaryAPFSVolume(caseSensitive: true), .timeLimit(.minutes(5)))
 struct SnapshotStoreCaseSensitiveTests {
     @Test("names differing only in case are two files, each copied")
     func caseOnlyDifferences() async throws {
