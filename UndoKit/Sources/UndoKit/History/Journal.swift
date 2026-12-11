@@ -53,7 +53,7 @@ public actor Journal {
 
     let pool: DatabasePool
     let clock: any WallClock
-    private let foldersList: URL?
+    let foldersList: URL?
 
     private static let openQueue = DispatchQueue(label: "UndoKit.Journal.open")
 
@@ -74,13 +74,19 @@ public actor Journal {
     ///
     /// `foldersList` is rewritten whenever a folder is added: the watched folders survive a damaged
     /// database even without a backup.
-    public static func open(at url: URL, clock: any WallClock, foldersList: URL? = nil) async throws -> Journal {
-        try await open(at: url, clock: clock, foldersList: foldersList, migrator: HistorySchema.migrator)
+    ///
+    /// `fullCheck` runs `integrity_check` (every page) instead of `quick_check`: used when SQLite
+    /// reported corruption while running, which `quick_check` can miss.
+    public static func open(at url: URL, clock: any WallClock, foldersList: URL? = nil,
+                            fullCheck: Bool = false) async throws -> Journal {
+        try await open(at: url, clock: clock, foldersList: foldersList, migrator: HistorySchema.migrator,
+                       fullCheck: fullCheck)
     }
 
     static func open(at url: URL, clock: any WallClock, foldersList: URL? = nil,
-                     migrator: DatabaseMigrator) async throws -> Journal {
-        let pool = try await onOpenQueue { try openBlocking(at: url, migrator: migrator) }
+                     migrator: DatabaseMigrator, fullCheck: Bool = false) async throws -> Journal {
+        let check = fullCheck ? "integrity_check" : "quick_check"
+        let pool = try await onOpenQueue { try openBlocking(at: url, migrator: migrator, check: check) }
         return Journal(pool: pool, clock: clock, foldersList: foldersList)
     }
 
@@ -90,9 +96,9 @@ public actor Journal {
         }
     }
 
-    private static func openBlocking(at url: URL, migrator: DatabaseMigrator) throws -> DatabasePool {
+    private static func openBlocking(at url: URL, migrator: DatabaseMigrator, check: String) throws -> DatabasePool {
         do {
-            try preflightBlocking(at: url, migrator: migrator, check: "quick_check")
+            try preflightBlocking(at: url, migrator: migrator, check: check)
             var configuration = Configuration()
             configuration.label = "UndoKit.history"
             configuration.foreignKeysEnabled = true
@@ -276,13 +282,15 @@ public actor Journal {
         }
     }
 
-    /// Every watched folder, in the order they were added.
+    /// Every watched folder, in the order they were added. Unwatched folders whose history is still
+    /// kept are not included.
     public func folders() async throws -> [Folder] {
-        try await pool.read { try Folder.fetchAll($0, sql: "SELECT * FROM folders ORDER BY id") }
+        try await pool.read { try Folder.fetchAll($0, sql: "SELECT * FROM folders WHERE unwatched_at IS NULL ORDER BY id") }
     }
 
+    /// The watched folders, as the folder list keeps them.
     static func folderListEntries(_ db: Database) throws -> [FolderList.Entry] {
-        try Row.fetchAll(db, sql: "SELECT * FROM folders ORDER BY id").map { row in
+        try Row.fetchAll(db, sql: "SELECT * FROM folders WHERE unwatched_at IS NULL ORDER BY id").map { row in
             FolderList.Entry(uuid: row["uuid"], path: row["path"], rootKey: row["root_key"],
                              deviceUUID: row["device_uuid"], caseSensitive: row["case_sensitive"],
                              addedAt: row["added_at"], ignoreRules: row["ignore_rules"])
@@ -587,6 +595,16 @@ public actor Journal {
                 """, arguments: [cutoff])
             let removedSnapshots = db.changesCount
 
+            // An unwatched folder whose history has all expired is forgotten (its gaps with it).
+            let forgotten = try String.fetchAll(db, sql: """
+                DELETE FROM folders WHERE unwatched_at IS NOT NULL AND unwatched_at < ?
+                  AND NOT EXISTS (SELECT 1 FROM entries WHERE entries.folder_id = folders.id)
+                  AND NOT EXISTS (SELECT 1 FROM snapshots WHERE snapshots.folder_id = folders.id)
+                  AND NOT EXISTS (SELECT 1 FROM pending_snapshots p WHERE p.folder_id = folders.id)
+                  AND NOT EXISTS (SELECT 1 FROM pending_restores p WHERE p.folder_id = folders.id)
+                RETURNING uuid
+                """, arguments: [cutoff])
+
             let referenced = try db.cachedStatement(sql: HistoryQuery.storedPathReferenced("").sql)
             let queue = try db.cachedStatement(sql: """
                 INSERT OR IGNORE INTO pending_deletions (stored_path, queued_at) VALUES (?, ?)
@@ -598,7 +616,8 @@ public actor Journal {
                 deletable.append(path)
             }
             return PruneResult(cutoff: cutoffDate, removedEntries: removedEntries,
-                               removedSnapshots: removedSnapshots, deletableStoredPaths: deletable)
+                               removedSnapshots: removedSnapshots, deletableStoredPaths: deletable,
+                               forgottenFolders: forgotten.sorted())
         }
     }
 

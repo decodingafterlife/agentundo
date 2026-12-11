@@ -1,0 +1,357 @@
+import Darwin
+import Foundation
+import GRDB
+import Testing
+import UndoIPC
+@testable import UndoKit
+import UndoTestSupport
+
+/// Quick timings so the engine's watchers record and retry within a test.
+private let engineWatchTiming = WatchTiming(quiet: .milliseconds(200), maximumDelay: .seconds(2),
+                                            retryDelays: [.milliseconds(300)], missingRecheck: .milliseconds(300))
+
+private func engineConfiguration(_ locations: EngineLocations, clock: any WallClock = SystemWallClock(),
+                                 license: LicenseStatus = .noKey) -> AgentEngine.Configuration {
+    var maintenance = MaintenanceScheduler.Timing()
+    maintenance.lowSpaceThreshold = 0  // test images are small; low space is tested elsewhere
+    return AgentEngine.Configuration(locations: locations, clock: clock, watchTiming: engineWatchTiming,
+                                     maintenanceTiming: maintenance, tickInterval: .seconds(3_600),
+                                     heartbeatInterval: .seconds(3_600), startRetryDelays: [.milliseconds(200)],
+                                     stopFlushDeadline: .seconds(10), license: { license })
+}
+
+private func write(_ url: URL, _ text: String) throws {
+    try Data(text.utf8).write(to: url)
+}
+
+private extension AgentEngine {
+    func expect(_ call: AgentCall) async throws -> AgentResponse {
+        try await handle(call).get()
+    }
+
+    func folderInfo(_ path: String) async throws -> FolderInfo? {
+        guard case .folders(let folders) = try await expect(.listFolders) else { return nil }
+        return folders.first { $0.path == path }
+    }
+}
+
+/// Exports the engine's service on an in-process anonymous listener, as the agent does on its Mach
+/// service.
+private final class EngineListener: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
+    // @unchecked: the listener and delegate are set once in init and only used by XPC afterwards.
+    let listener = NSXPCListener.anonymous()
+    private let delegate: AgentListenerDelegate
+
+    init(engine: AgentEngine) {
+        delegate = AgentListenerDelegate(service: AgentService(engine: engine))
+        super.init()
+        listener.delegate = delegate
+        listener.resume()
+    }
+
+    deinit { listener.invalidate() }
+}
+
+@Suite("Agent engine", .temporaryAPFSVolume(sizeMegabytes: 300))
+struct AgentEngineTests {
+    @Test("startup ingests the spool and records the gap; watch, checkpoint and restore go through XPC; a clean stop leaves a 'stopped' gap")
+    func lifecycleOverXPC() async throws {
+        let volume = try TemporaryAPFSVolume.requireCurrent()
+        let locations = try volume.makeEngineLocations()
+        let watched = try volume.makeScratchDirectory(named: "project")
+        try write(watched.appendingPathComponent("a.txt"), "v1")
+
+        let engine = AgentEngine(configuration: engineConfiguration(locations))
+        await engine.start()
+        #expect(await engine.state == .running)
+        let server = EngineListener(engine: engine)
+        let client = AgentClient(endpoint: server.listener.endpoint)
+
+        guard case .hello(let hello) = try await client.request(.hello, timeout: .seconds(5)) else { Issue.record(); return }
+        #expect(hello.protocolVersion == AgentProtocol.version && hello.state == "running")
+        guard case .folder(let folder, let reattached) = try await client.request(.watch(path: watched.path), timeout: .seconds(30))
+        else { Issue.record(); return }
+        #expect(!reattached && folder.state == "watching")
+
+        try write(watched.appendingPathComponent("a.txt"), "v2")
+        guard case .checkpoint(let checkpoint) = try await client.request(
+            .checkpoint(path: watched.appendingPathComponent("a.txt").path, label: "before rm", sessionID: "s", agent: "claude"),
+            timeout: .seconds(30)) else { Issue.record(); return }
+        #expect(checkpoint.trigger == "checkpoint" && checkpoint.folderID == folder.id)
+        let journal = try #require(await engine.currentJournal)
+        #expect(try await journal.history(of: "a.txt").count == 2)  // the checkpoint flushed the edit first
+
+        try FileManager.default.removeItem(at: watched.appendingPathComponent("a.txt"))
+        guard case .restorePreview(let preview) = try await client.request(.previewRestore(RestoreRequest(
+            folderID: folder.id, paths: nil, at: nil, snapshotID: checkpoint.id, initiator: "cli")), timeout: .seconds(30))
+        else { Issue.record(); return }
+        #expect(preview.actions.map(\.path) == ["a.txt"])
+        guard case .restoreResult(let result) = try await client.request(.confirmRestore(RestoreConfirm(
+            planHash: preview.planHash, allowDeletes: false, unlockLocked: false, initiator: "cli")), timeout: .seconds(30))
+        else { Issue.record(); return }
+        #expect(result.isComplete)
+        #expect(try String(contentsOf: watched.appendingPathComponent("a.txt"), encoding: .utf8) == "v2")
+        await #expect(throws: AgentCallError.agent(.refused("this preview has expired or is unknown; preview the restore again"))) {
+            _ = try await client.request(.confirmRestore(RestoreConfirm(planHash: preview.planHash, allowDeletes: false,
+                                                                        unlockLocked: false, initiator: "cli")),
+                                         timeout: .seconds(10))
+        }
+        await #expect(throws: AgentCallError.agent(.notFound("no watched folder contains /elsewhere"))) {
+            _ = try await client.request(.checkpoint(path: "/elsewhere", label: nil, sessionID: nil, agent: nil), timeout: .seconds(10))
+        }
+
+        await engine.stop()
+        #expect(await engine.state == .stopped)
+        await #expect(throws: AgentCallError.agent(.notReady(state: "stopped"))) {
+            _ = try await client.request(.listFolders, timeout: .seconds(5))
+        }
+
+        let again = AgentEngine(configuration: engineConfiguration(locations))
+        await again.start()
+        let reopened = try #require(await again.currentJournal)
+        #expect(try await reopened.gaps().map(\.kind) == [.stopped])
+        #expect(try await again.folderInfo(folder.path)?.state == "watching")
+        await again.stop()
+    }
+
+    @Test("a checkpoint spooled before a folder was deleted, ingested after: restoring to it brings the folder back")
+    func missedCheckpointRestores() async throws {
+        let volume = try TemporaryAPFSVolume.requireCurrent()
+        let locations = try volume.makeEngineLocations()
+        let watched = try volume.makeScratchDirectory(named: "project")
+        let dist = watched.appendingPathComponent("dist")
+        try FileManager.default.createDirectory(at: dist, withIntermediateDirectories: false)
+        try write(dist.appendingPathComponent("app.js"), "built")
+        let engine = AgentEngine(configuration: engineConfiguration(locations))
+        await engine.start()
+        guard case .folder(let folder, _) = try await engine.expect(.watch(path: watched.path)) else { Issue.record(); return }
+        let journal = try #require(await engine.currentJournal)
+
+        // The hook could not reach the agent and spooled the checkpoint; then the command ran.
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(MissedCheckpointSpool.append(MissedCheckpoint(sessionID: "s", time: Date(), label: "Bash: rm -rf dist"),
+                                             directory: locations.spoolDirectory) == .appended)
+        try FileManager.default.removeItem(at: dist)
+        try await waitUntil("deletion recorded") { try await journal.history(of: "dist").count == 2 }
+        let before = try await journal.allSnapshots().count
+
+        await engine.runTick()  // ingests the spool
+        #expect(try await journal.allSnapshots().count == before)  // no snapshot of the folder without dist
+        guard case .timeline(let timeline) = try await engine.expect(.timeline(folderID: folder.id, since: nil, until: nil, limit: 50))
+        else { Issue.record(); return }
+        let labelled = try #require(timeline.first { !$0.missedCheckpoints.isEmpty })
+        #expect(labelled.missedCheckpoints.map(\.label) == ["Bash: rm -rf dist"])
+        #expect(labelled.missedCheckpoints[0].approximate && labelled.missedCheckpoints[0].gapNotice == nil)
+
+        guard case .restorePreview(let preview) = try await engine.expect(.previewRestore(RestoreRequest(
+            folderID: folder.id, paths: nil, at: nil, snapshotID: labelled.id, initiator: "cli"))) else { Issue.record(); return }
+        guard case .restoreResult(let result) = try await engine.expect(.confirmRestore(RestoreConfirm(
+            planHash: preview.planHash, allowDeletes: true, unlockLocked: false, initiator: "cli"))) else { Issue.record(); return }
+        #expect(result.isComplete)
+        #expect(try String(contentsOf: dist.appendingPathComponent("app.js"), encoding: .utf8) == "built")
+        await engine.stop()
+    }
+
+    @Test("one folder missing and one unreadable never stop the others; nothing unreadable is taken for deleted")
+    func folderFailuresAreIsolated() async throws {
+        let volume = try TemporaryAPFSVolume.requireCurrent()
+        let locations = try volume.makeEngineLocations()
+        let gone = try volume.makeScratchDirectory(named: "gone")
+        let locked = try volume.makeScratchDirectory(named: "locked")
+        let fine = try volume.makeScratchDirectory(named: "fine")
+        for folder in [gone, locked, fine] { try write(folder.appendingPathComponent("f.txt"), "1") }
+
+        let engine = AgentEngine(configuration: engineConfiguration(locations))
+        await engine.start()
+        for folder in [gone, locked, fine] { _ = try await engine.expect(.watch(path: folder.path)) }
+        await engine.stop()
+
+        try FileManager.default.removeItem(at: gone)
+        #expect(chmod(locked.path, 0) == 0)
+        defer { chmod(locked.path, 0o755) }
+
+        let restarted = AgentEngine(configuration: engineConfiguration(locations))
+        await restarted.start()
+        #expect(await restarted.state == .running)
+        try await waitUntil("folder states") {
+            let states = [try await restarted.folderInfo(gone.path)?.state, try await restarted.folderInfo(locked.path)?.state,
+                          try await restarted.folderInfo(fine.path)?.state]
+            return states == ["missing", "access_denied", "watching"]
+        }
+        let journal = try #require(await restarted.currentJournal)
+        try write(fine.appendingPathComponent("g.txt"), "new")
+        try await waitUntil("change recorded in the healthy folder") { try await !journal.history(of: "g.txt").isEmpty }
+        let deletions = try await journal.withReader {
+            try Int.fetchOne($0, sql: "SELECT count(*) FROM entries WHERE kind = 'deleted'")!
+        }
+        #expect(deletions == 0)
+        #expect(try await journal.activeAlerts().map(\.kind).contains(AlertKind.folderAccessDenied.rawValue))
+
+        #expect(chmod(locked.path, 0o755) == 0)
+        try await waitUntil("unreadable folder watched again") { try await restarted.folderInfo(locked.path)?.state == "watching" }
+        await restarted.stop()
+    }
+
+    @Test("a folder whose baseline was interrupted gets one at the next start")
+    func interruptedBaseline() async throws {
+        let volume = try TemporaryAPFSVolume.requireCurrent()
+        let locations = try volume.makeEngineLocations()
+        let watched = try volume.makeScratchDirectory(named: "project")
+        try write(watched.appendingPathComponent("a.txt"), "v1")
+        // As if the agent died between adding the folder and recording its baseline.
+        let startup = try await HistoryStartup.open(locations: locations, clock: SystemWallClock())
+        var info = stat()
+        #expect(stat(watched.path, &info) == 0)
+        let path = try #require(realpath(watched.path, nil).map { defer { free($0) }; return String(cString: $0) })
+        let folder = try await startup.journal.addFolder(path: path, caseSensitive: false, rootInode: UInt64(info.st_ino))
+        try await startup.journal.close()
+
+        let engine = AgentEngine(configuration: engineConfiguration(locations))
+        await engine.start()
+        let journal = try #require(await engine.currentJournal)
+        try await waitUntil("baseline recorded") { try await !journal.history(of: "a.txt").isEmpty }
+        #expect(try await journal.snapshots(folder: folder.id).map(\.trigger) == [.baseline])
+        await engine.stop()
+    }
+
+    @Test("a database from a newer AgentUndo stops the engine without retrying; another error is retried until it clears")
+    func degradedStarts() async throws {
+        let volume = try TemporaryAPFSVolume.requireCurrent()
+        let newer = try volume.makeEngineLocations()
+        var migrator = HistorySchema.migrator
+        migrator.registerMigration("from-a-newer-version") { _ in }
+        try await Journal.open(at: newer.databaseURL, clock: SystemWallClock(), migrator: migrator).close()
+        let engine = AgentEngine(configuration: engineConfiguration(newer))
+        await engine.start()
+        guard case .degraded(_, let retrying) = await engine.state else { Issue.record("not degraded"); return }
+        #expect(!retrying)
+        #expect(try await engine.handle(.listFolders) == .failure(.notReady(state: await engine.state.summary)))
+        guard case .status(let status) = try await engine.expect(.status) else { Issue.record(); return }
+        #expect(status.state == "degraded" && status.detail != nil)
+
+        // The process-wide iCloud policy could not be set: never watches, never retries.
+        var refused = engineConfiguration(try volume.makeEngineLocations())
+        refused.refusal = "the iCloud placeholder policy could not be set"
+        let unsafe = AgentEngine(configuration: refused)
+        await unsafe.start()
+        #expect(await unsafe.state == .degraded(reason: "the iCloud placeholder policy could not be set", retrying: false))
+        #expect(await unsafe.currentJournal == nil)
+
+        // The data folder cannot be written: retried, and running once it can.
+        let blocked = try volume.makeEngineLocations()
+        #expect(chmod(blocked.root.path, 0o500) == 0)
+        let retried = AgentEngine(configuration: engineConfiguration(blocked))
+        await retried.start()
+        guard case .degraded(_, true) = await retried.state else { Issue.record("not retrying"); return }
+        #expect(chmod(blocked.root.path, 0o700) == 0)
+        try await waitUntil("running after the retry") { await retried.state == .running }
+        await retried.stop()
+    }
+
+    @Test("corruption reported while running: watching stops, the history is restored from the backup, and watching resumes")
+    func corruptionWhileRunning() async throws {
+        let volume = try TemporaryAPFSVolume.requireCurrent()
+        let locations = try volume.makeEngineLocations()
+        let watched = try volume.makeScratchDirectory(named: "project")
+        try write(watched.appendingPathComponent("a.txt"), "v1")
+        let damage = Switch()
+        let databasePath = locations.databaseURL.path
+        let engine = AgentEngine(configuration: engineConfiguration(locations), hooks: EngineTestHooks(afterTearDown: {
+            guard damage.isOn else { return }
+            // Every page after the header becomes garbage.
+            let fd = open(databasePath, O_WRONLY)
+            guard fd >= 0 else { return }
+            let junk = [UInt8](repeating: 0xA5, count: 4096 * 8)
+            _ = pwrite(fd, junk, junk.count, 4096)
+            close(fd)
+        }))
+        await engine.start()
+        _ = try await engine.expect(.watch(path: watched.path))
+        let journal = try #require(await engine.currentJournal)
+        try await journal.makeBackup(in: locations.backupsDirectory)
+
+        damage.isOn = true
+        await engine.report(DatabaseError(resultCode: .SQLITE_CORRUPT))
+        #expect(await engine.state == .running)
+        let recovered = try #require(await engine.currentJournal)
+        let alert = try #require(try await recovered.activeAlerts().first { $0.kind == AlertKind.databaseRecovered.rawValue })
+        #expect(alert.detail?.contains("backup_date") == true)
+        #expect(try await recovered.gaps().last?.kind == .recovered)
+        let kept = try FileManager.default.contentsOfDirectory(atPath: locations.root.path)
+        #expect(kept.contains { $0.hasPrefix("history.damaged-") })
+
+        try write(watched.appendingPathComponent("b.txt"), "after")
+        try await waitUntil("watching resumed") { try await !recovered.history(of: "b.txt").isEmpty }
+
+        // Reported again within the hour, with a database that would pass its checks: replaced
+        // anyway, and the current database set aside, never deleted.
+        damage.isOn = false
+        let damagedBefore = kept.filter { $0.hasPrefix("history.damaged-") && $0.hasSuffix(".sqlite") }.count
+        await engine.report(DatabaseError(resultCode: .SQLITE_CORRUPT))
+        #expect(await engine.state == .running)
+        let after = try FileManager.default.contentsOfDirectory(atPath: locations.root.path)
+        #expect(after.filter { $0.hasPrefix("history.damaged-") && $0.hasSuffix(".sqlite") }.count == damagedBefore + 1)
+        let again = try #require(await engine.currentJournal)
+        let reason = try #require(try await again.activeAlerts().first { $0.kind == AlertKind.databaseRecovered.rawValue }?.detail)
+        #expect(reason.contains("again within an hour") && reason.contains("backup_date"))
+        await engine.stop()
+    }
+
+    @Test("unwatch keeps the history; watching the same folder again reattaches it, after the window a new history starts")
+    func unwatchAndRewatch() async throws {
+        let volume = try TemporaryAPFSVolume.requireCurrent()
+        let locations = try volume.makeEngineLocations()
+        let watched = try volume.makeScratchDirectory(named: "project")
+        try write(watched.appendingPathComponent("a.txt"), "v1")
+        let clock = TestWallClock(Date())
+        let engine = AgentEngine(configuration: engineConfiguration(locations, clock: clock))
+        await engine.start()
+        guard case .folder(let folder, _) = try await engine.expect(.watch(path: watched.path)) else { Issue.record(); return }
+        #expect(try await engine.handle(.unwatch(folderID: folder.id, keepHistory: false))
+            == .failure(.refused("deleting a folder's history needs confirmation in the AgentUndo app")))
+        guard case .unwatched = try await engine.expect(.unwatch(folderID: folder.id, keepHistory: true)) else { Issue.record(); return }
+        #expect(try await engine.folderInfo(folder.path) == nil)
+
+        try write(watched.appendingPathComponent("a.txt"), "v2")  // changed while not watched
+        clock.advance(by: 3 * 86_400)
+        guard case .folder(let back, let reattached) = try await engine.expect(.watch(path: watched.path)) else { Issue.record(); return }
+        #expect(reattached && back.id == folder.id)
+        let journal = try #require(await engine.currentJournal)
+        #expect(try await journal.history(of: "a.txt").count == 2)
+        #expect(try await journal.gaps().contains { $0.kind == .unwatched && $0.folderID == folder.id })
+
+        // Unwatched past the Free window: cleanup forgets it and removes its store folder.
+        let uuid = try #require(try await journal.folder(folder.id)).uuid
+        #expect(FileManager.default.fileExists(atPath: locations.storeRoot.appendingPathComponent(uuid).path))
+        _ = try await engine.expect(.unwatch(folderID: folder.id, keepHistory: true))
+        clock.advance(by: 8 * 86_400)
+        await engine.runTick()
+        #expect(try await journal.folder(folder.id) == nil)
+        #expect(!FileManager.default.fileExists(atPath: locations.storeRoot.appendingPathComponent(uuid).path))
+        guard case .folder(let fresh, let freshReattached) = try await engine.expect(.watch(path: watched.path)) else { Issue.record(); return }
+        #expect(!freshReattached)
+        #expect(try #require(try await journal.folder(fresh.id)).uuid != uuid)
+        #expect(try await journal.history(of: "a.txt").count == 1)  // a new baseline, nothing older
+        await engine.stop()
+    }
+
+    @Test("before sleep, pending changes are recorded at once; sleep records no gap")
+    func sleep() async throws {
+        let volume = try TemporaryAPFSVolume.requireCurrent()
+        let locations = try volume.makeEngineLocations()
+        let watched = try volume.makeScratchDirectory(named: "project")
+        var configuration = engineConfiguration(locations)
+        configuration.watchTiming = WatchTiming(quiet: .seconds(60), maximumDelay: .seconds(120))
+        let engine = AgentEngine(configuration: configuration)
+        await engine.start()
+        _ = try await engine.expect(.watch(path: watched.path))
+        let journal = try #require(await engine.currentJournal)
+        try write(watched.appendingPathComponent("late.txt"), "written just before the lid closed")
+        try await Task.sleep(for: .milliseconds(300))  // seen by FSEvents, far from settled
+        await engine.willSleep()
+        #expect(try await !journal.history(of: "late.txt").isEmpty)
+        await engine.didWake(asleepFor: 36_000)
+        #expect(try await journal.gaps().isEmpty)
+        await engine.stop()
+    }
+}

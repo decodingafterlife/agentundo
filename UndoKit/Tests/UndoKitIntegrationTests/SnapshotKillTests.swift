@@ -5,7 +5,7 @@ import Testing
 import UndoTestSupport
 
 /// The test-only helper executable, built next to this test bundle.
-private func helperPath() throws -> String {
+func helperPath() throws -> String {
     var info = Dl_info()
     guard dladdr(#dsohandle, &info) != 0, let name = info.dli_fname else { throw POSIXError(.ENOENT) }
     var url = URL(fileURLWithPath: String(cString: name))

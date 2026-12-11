@@ -15,6 +15,9 @@
 //   cleanup:<seconds since 1970>
 //                     with the clock at that time, run cleanup (Pro window) on the existing history
 //                     and stop once it is pruned, before any copy is deleted
+//   engine            run the agent's engine (real FSEvents), watching the folder; print "RUNNING".
+//                     On SIGTERM, stop as the agent does and exit 0 after printing "STOPPED-CLEAN"
+//   policy            apply the agent's process-wide I/O policy and print "POLICY OFF" if it holds
 // Prints "STOPPED" (and flushes) when it reaches the point; "DONE" if it never did.
 import Darwin
 import Foundation
@@ -40,6 +43,36 @@ struct FixedClock: WallClock {
 
 let point = arguments[3]
 let locations = EngineLocations(root: URL(fileURLWithPath: arguments[1], isDirectory: true))
+
+if point == "policy" {
+    try ProcessPolicy.disableDatalessMaterialization()
+    FileHandle.standardOutput.write(Data((ProcessPolicy.datalessMaterializationIsOff() ? "POLICY OFF\n" : "POLICY ON\n").utf8))
+    exit(0)
+}
+if point == "engine" {
+    let engine = AgentEngine(configuration: .init(locations: locations))
+    // As in the agent: SIGTERM is handled by a dispatch source, never by the default action. On the
+    // main queue: closures in top-level code are main-actor isolated, and Swift checks it.
+    signal(SIGTERM, SIG_IGN)
+    let termination = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+    termination.setEventHandler {
+        Task {
+            await engine.stop()
+            FileHandle.standardOutput.write(Data("STOPPED-CLEAN\n".utf8))
+            exit(0)
+        }
+    }
+    termination.resume()
+    await engine.start()
+    // Several folders may be given, separated by "|".
+    for path in arguments[2].split(separator: "|").map(String.init) {
+        if case .failure(let error) = await engine.handle(.watch(path: path)), error != .refused("\(path) is already watched") {
+            FileHandle.standardError.write(Data("watch failed: \(error)\n".utf8))
+        }
+    }
+    FileHandle.standardOutput.write(Data("RUNNING\n".utf8))
+    while true { try await Task.sleep(for: .seconds(3_600)) }
+}
 var hooks = StoreTestHooks()
 var watcherHooks = WatcherTestHooks()
 if point.hasPrefix("copies:"), let count = Int(point.dropFirst("copies:".count)) {

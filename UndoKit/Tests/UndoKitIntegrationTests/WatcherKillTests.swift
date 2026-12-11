@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Synchronization
 import Testing
 @testable import UndoKit
 import UndoTestSupport
@@ -44,11 +45,25 @@ struct WatcherKillTests {
         #expect(try await journal.pendingSnapshots().isEmpty)
         let store = try await SnapshotStore.open(journal: journal, locations: fixture.locations)
         let watcher = Watcher(store: store, timing: WatchTiming(quiet: .seconds(1), maximumDelay: .seconds(5)))
+        let errors = Mutex<[String]>([])
+        await watcher.setFailureHandler { error in errors.withLock { $0.append(String(describing: error)) } }
         try await watcher.start()
         let folder = try #require(try await journal.folders().first)
-        try await waitUntil("changes recorded") {
-            let created = try await journal.history(of: "new.txt"), renamed = try await journal.history(of: "renamed.txt")
-            return !created.isEmpty && !renamed.isEmpty
+        do {
+            try await waitUntil("changes recorded") {
+                let created = try await journal.history(of: "new.txt"), renamed = try await journal.history(of: "renamed.txt")
+                return !created.isEmpty && !renamed.isEmpty
+            }
+        } catch {
+            // What the restarted watcher did, so a failure says why.
+            let snapshots = try await journal.allSnapshots().map { "\($0.id) \($0.trigger.rawValue)" }
+            let current = FSEventsGetCurrentEventId()
+            Issue.record("""
+                status \(String(describing: await watcher.status(of: folder.id))), errors \(errors.withLock { $0 }), saved event ID \(folder.lastEventID.map(String.init) ?? "none"), \
+                current \(current), snapshots \(snapshots), \
+                histories \(try await ["new.txt", "renamed.txt", "edit.txt", "gone.txt", "old.txt"].asyncMap { "\($0): \(try await journal.history(of: $0).count)" })
+                """)
+            throw error
         }
         try await watcher.flush(folder: folder.id)
         for path in ["new.txt", "renamed.txt", "gone.txt", "old.txt"] {
@@ -60,5 +75,13 @@ struct WatcherKillTests {
                                            layout: StoreLayout(root: fixture.locations.storeRoot))
         await watcher.stop()
         try await journal.close()
+    }
+}
+
+private extension Array {
+    func asyncMap<T>(_ transform: (Element) async throws -> T) async rethrows -> [T] {
+        var result: [T] = []
+        for element in self { result.append(try await transform(element)) }
+        return result
     }
 }

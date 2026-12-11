@@ -5,6 +5,14 @@ import GRDB
 /// What the agent runs when it starts, before watching anything: open the history, recover it if it
 /// is damaged, and check the store against it.
 public enum HistoryStartup {
+    public enum Reopen: Sendable, Equatable {
+        /// The agent is starting.
+        case startup
+        /// SQLite reported corruption while running (`reported`); `repeated` if a recovery already
+        /// happened within the last hour.
+        case afterCorruption(String, repeated: Bool)
+    }
+
     public struct Outcome: Sendable {
         public var journal: Journal
         /// Set when the database was damaged and replaced.
@@ -24,12 +32,25 @@ public enum HistoryStartup {
     ///   recovered history does not know (kept, never deleted). Every copy the recovered history refers
 ///   to is then checked, and entries whose copy is gone are flagged `missing_copy`.
     /// - Any other error is thrown as is; nothing is renamed or replaced.
-    public static func open(locations: EngineLocations, clock: any WallClock) async throws -> Outcome {
+    ///
+    /// `reopen` is for SQLite reporting corruption while the agent runs (the journal is closed first):
+    /// the database is then checked with the full `integrity_check`, and replaced if it fails; if
+    /// corruption was already recovered from within the last hour, it is replaced without a check (a
+    /// check that passes would not stop the same errors). Replacing never deletes the database: it is
+    /// renamed aside like any damaged one.
+    public static func open(locations: EngineLocations, clock: any WallClock, reopen: Reopen = .startup) async throws
+        -> Outcome
+    {
         let databaseURL = locations.databaseURL
         var recovery: Recovery?
         let journal: Journal
         do {
-            journal = try await Journal.open(at: databaseURL, clock: clock, foldersList: locations.foldersListURL)
+            if case .afterCorruption(let reported, repeated: true) = reopen {
+                throw Journal.OpenProblem.damaged("corruption reported again within an hour of a recovery: \(reported)")
+            }
+            let fullCheck = if case .afterCorruption = reopen { true } else { false }
+            journal = try await Journal.open(at: databaseURL, clock: clock, foldersList: locations.foldersListURL,
+                                             fullCheck: fullCheck)
         } catch Journal.OpenProblem.damaged(let reason) {
             let replaced = try await Journal.onOpenQueue {
                 try replaceDamagedBlocking(databaseURL, reason: reason, backups: locations.backupsDirectory,
@@ -37,9 +58,18 @@ public enum HistoryStartup {
             }
             journal = try await Journal.open(at: databaseURL, clock: clock, foldersList: locations.foldersListURL)
             try await journal.forgetPendingWork()
-            let folders = try await Journal.onOpenQueue { try FolderList.read(from: locations.foldersListURL) }
+            let listed = try await Journal.onOpenQueue { try FolderList.readIfPresent(from: locations.foldersListURL) }
             var result = replaced
-            result.foldersFromList = try await journal.adoptFolders(from: folders)
+            result.foldersFromList = try await journal.adoptFolders(from: listed ?? [])
+            // The list is rewritten in the transaction that unwatches a folder: one the backup still
+            // watches was unwatched after it, and is unwatched again (its history kept, expiring).
+            if let listed {
+                let uuids = Set(listed.map(\.uuid))
+                for folder in try await journal.folders() where !uuids.contains(folder.uuid) {
+                    try await journal.unwatch(folder.id)
+                    result.foldersUnwatchedFromList += 1
+                }
+            }
             recovery = result
         }
 
@@ -54,12 +84,14 @@ public enum HistoryStartup {
                 "unrecognised_items": store.unrecognised.count,
                 "unrecognised_bytes": store.unrecognisedBytes,
                 "folders_from_list": recovery.foldersFromList,
+                "folders_unwatched_from_list": recovery.foldersUnwatchedFromList,
             ]
             switch recovery.source {
             case .backup(let url, let takenAt):
                 details["source"] = "backup"
                 details["backup"] = url.lastPathComponent
                 details["backup_taken_at"] = DatabaseTime.nanoseconds(takenAt)
+                details["backup_date"] = takenAt.formatted(Date.ISO8601FormatStyle())
             case .empty:
                 details["source"] = "empty"
             }

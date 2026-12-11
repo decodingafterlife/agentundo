@@ -24,11 +24,17 @@ public enum FolderList {
     /// The folders in the list; empty if there is no list. Throws if the list exists but cannot be
     /// read, rather than pretending no folders are watched.
     static func read(from url: URL) throws -> [Entry] {
+        try readIfPresent(from: url) ?? []
+    }
+
+    /// The folders in the list, or nil if there is no list (which says nothing about what is
+    /// watched, unlike an empty list).
+    static func readIfPresent(from url: URL) throws -> [Entry]? {
         let data: Data
         do {
             data = try Data(contentsOf: url)
         } catch CocoaError.fileReadNoSuchFile {
-            return []
+            return nil
         }
         return try PropertyListDecoder().decode([Entry].self, from: data)
     }

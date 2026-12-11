@@ -80,9 +80,36 @@ public actor SnapshotStore {
         where try PathKey.key(for: String(folder.path.dropFirst()), caseSensitive: target.caseSensitive) == newKey {
             throw WatchRefusal.alreadyWatched(target.path)
         }
+        // The same folder (inode on this volume), unwatched while its history lasts: reattached, and
+        // compared with that history instead of a new baseline.
+        if let old = try await journal.unwatchedFolder(rootInode: UInt64(target.identity.inode)) {
+            let folder = try await journal.reattach(old.id, path: target.path, deviceUUID: target.deviceUUID)
+            return (folder, try await rescan(folder: folder.id, eventID: eventID, deviceUUID: target.deviceUUID))
+        }
         let folder = try await journal.addFolder(path: target.path, caseSensitive: target.caseSensitive,
                                                  deviceUUID: target.deviceUUID, rootInode: UInt64(target.identity.inode))
         return (folder, try await baseline(folder: folder.id, eventID: eventID))
+    }
+
+    /// Stops recording the folder; its history expires with the normal retention, and watching the
+    /// same folder again before then reattaches it (`Journal.unwatch`). The caller stops watching
+    /// it first.
+    @discardableResult
+    public func unwatch(folder: FolderID) async throws -> Date {
+        try await serialized { store in try await store.journal.unwatch(folder) }
+    }
+
+    /// Records a checkpoint: a snapshot marking this moment in the folder's timeline (labelled, for
+    /// an agent session). The watcher flushes first, so it follows every change already made.
+    public func checkpoint(folder: FolderID, label: String?, sessionID: String?, agent: String?) async throws -> Snapshot {
+        try await serialized { store in
+            let folder = try await store.folder(folder)
+            let result = try await store.copyAndRecord(folder, scope: .paths([]), rules: try Self.rules(of: folder),
+                                                       trigger: .checkpoint, label: label, sessionID: sessionID,
+                                                       agent: agent, eventID: nil, recordEmpty: true)
+            guard let snapshot = result.snapshot else { throw Problem.unknownFolder(folder.id) }
+            return snapshot
+        }
     }
 
     /// Copies everything in the folder that the history does not already describe, and records
@@ -99,11 +126,13 @@ public actor SnapshotStore {
     /// Compares the whole folder with its history after watching was interrupted (a restart without
     /// usable FSEvents history, dropped events): records what changed and what is gone with trigger
     /// `rescan`, then saves `eventID` and the volume's `deviceUUID` as where watching resumes.
-    public func rescan(folder: FolderID, eventID: UInt64?, deviceUUID: String?) async throws -> CaptureResult {
+    /// `trigger` is `baseline` for a folder with no history yet (its first baseline was interrupted).
+    public func rescan(folder: FolderID, eventID: UInt64?, deviceUUID: String?,
+                       trigger: SnapshotTrigger = .rescan) async throws -> CaptureResult {
         try await serialized { store in
             let folder = try await store.folder(folder)
             return try await store.run(folder, scope: .everything, rules: try Self.rules(of: folder),
-                                       trigger: .rescan, label: nil, sessionID: nil, agent: nil,
+                                       trigger: trigger, label: nil, sessionID: nil, agent: nil,
                                        events: EventState(id: eventID, deviceUUID: deviceUUID))
         }
     }

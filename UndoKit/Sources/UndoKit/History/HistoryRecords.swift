@@ -9,7 +9,6 @@ public typealias EntryID = Int64
 public enum SnapshotTrigger: String, Sendable, Codable, CaseIterable {
     case baseline, change, checkpoint
     case beforeRestore = "before_restore"
-    case missedCheckpoint = "missed_checkpoint"
     /// Changes found after the agent was not watching (a restart, dropped events): recorded when
     /// found, without their intermediate versions.
     case rescan
@@ -99,6 +98,8 @@ public struct Folder: Sendable, Equatable {
     public var addedAt: Date
     /// The folder's ignore rules (`IgnoreRules` syntax), seeded from the defaults when it was added.
     public var ignoreRules: String
+    /// When the folder stopped being watched; its history expires with the normal retention.
+    public var unwatchedAt: Date?
 }
 
 public struct Snapshot: Sendable, Equatable {
@@ -110,6 +111,32 @@ public struct Snapshot: Sendable, Equatable {
     public var label: String?
     public var sessionID: String?
     public var agent: String?
+}
+
+/// A checkpoint the hook could not deliver, recorded later from its spool as a label on the newest
+/// snapshot at or before the time it was asked for. Approximate: changes made between that snapshot
+/// and the request (not yet settled) are not in it.
+public struct CheckpointLabel: Sendable, Equatable {
+    public var id: Int64
+    public var snapshotID: SnapshotID
+    public var label: String
+    public var sessionID: String?
+    public var requestedAt: Date
+    public var approximate: Bool
+    /// The time asked for was inside this gap: what it restores is the state before the gap.
+    public var gapID: Int64?
+}
+
+extension CheckpointLabel: FetchableRecord {
+    public init(row: Row) throws {
+        id = row["id"]
+        snapshotID = row["snapshot_id"]
+        label = row["label"]
+        sessionID = row["session_id"]
+        requestedAt = DatabaseTime.date(row["requested_at"])
+        approximate = row["approximate"]
+        gapID = row["gap_id"]
+    }
 }
 
 /// One path in a new snapshot, as the snapshot store recorded it.
@@ -167,7 +194,6 @@ public struct SnapshotDraft: Sendable, Equatable {
     public var lastEventID: UInt64?
     /// The pending restore this snapshot completes: its row is deleted in the same transaction.
     public var finishesRestore: String?
-
     public init(uuid: String = UUID().uuidString, folderID: FolderID?, trigger: SnapshotTrigger,
                 label: String? = nil, sessionID: String? = nil, agent: String? = nil, entries: [EntryDraft],
                 lastEventID: UInt64? = nil, finishesRestore: String? = nil) {
@@ -215,6 +241,9 @@ public struct PruneResult: Sendable, Equatable {
     /// Store-relative paths no entry refers to any more. Recorded in `pending_deletions` in the same
     /// transaction; the caller deletes the files, then calls `Journal.finishDeletions`.
     public var deletableStoredPaths: [String]
+    /// Unwatched folders (uuids) whose history had all expired and that were forgotten. Their store
+    /// directories are removed once empty.
+    public var forgottenFolders: [String] = []
 }
 
 // MARK: - Database mapping
@@ -242,6 +271,7 @@ extension Folder: FetchableRecord {
         paused = row["paused"]
         addedAt = DatabaseTime.date(row["added_at"])
         ignoreRules = row["ignore_rules"]
+        unwatchedAt = (row["unwatched_at"] as Int64?).map(DatabaseTime.date)
     }
 }
 
@@ -332,6 +362,10 @@ public enum AlertKind: String, Sendable, Equatable, CaseIterable {
     /// The store's volume has under 2 GB free (raised whenever it is seen, even if cleanup frees
     /// nothing).
     case diskLow = "disk_low"
+    /// macOS refused to let AgentUndo read a watched folder (privacy settings, or its permissions).
+    case folderAccessDenied = "folder_access_denied"
+    /// The hook could not reach the agent: checkpoints were recorded later from the spool.
+    case missedCheckpoints = "missed_checkpoints"
 }
 
 public struct Alert: Sendable, Equatable {
@@ -403,6 +437,8 @@ public struct Recovery: Sendable, Equatable {
     public var source: Source
     /// Watched folders restored from the folder list (added after the backup, or all of them).
     public var foldersFromList: Int
+    /// Folders the backup still watched but the folder list no longer has (unwatched after it).
+    public var foldersUnwatchedFromList = 0
 }
 
 /// A time the agent was not running: from its last sign of life to its next start.
@@ -412,12 +448,19 @@ public struct Gap: Sendable, Equatable {
         case stopped
         /// Killed or crashed: the gap starts at the last heartbeat, up to a minute before it ended.
         case crashed
+        /// The history was damaged and replaced by a backup: from the backup's last sign of life to
+        /// the recovery, what was recorded is lost.
+        case recovered
+        /// One folder was not watched (`folderID`): from its unwatch to watching it again.
+        case unwatched
     }
 
     public var id: Int64
     public var startedAt: Date
     public var endedAt: Date
     public var kind: Kind
+    /// Set for `unwatched` gaps, which concern one folder; the others concern every folder.
+    public var folderID: FolderID?
 }
 
 extension Gap: FetchableRecord {
@@ -426,5 +469,6 @@ extension Gap: FetchableRecord {
         startedAt = DatabaseTime.date(row["started_at"])
         endedAt = DatabaseTime.date(row["ended_at"])
         kind = try decode(row, "kind")
+        folderID = row["folder_id"]
     }
 }

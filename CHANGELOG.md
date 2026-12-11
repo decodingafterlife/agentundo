@@ -44,3 +44,12 @@
   window is kept. Every stored copy is checked daily and missing or damaged ones are reported. A
   checked backup of the history follows each cleanup, the history's full integrity check runs
   weekly, and low disk space (under 2 GB) is always reported.
+- Agent engine: starts in a fixed order (history check, interrupted restores, pending deletions,
+  the gap since the last run, missed checkpoints from the hook's spool, then each folder on its
+  own), stops cleanly on SIGTERM after recording pending changes, records nothing as a gap while
+  the Mac sleeps, never downloads iCloud placeholders, and recovers a history that SQLite reports
+  as damaged while running. One XPC request type with a protocol version, so mismatched builds say
+  so clearly. Unwatching keeps a folder's history until it expires; watching the same folder again
+  before then reattaches it. A checkpoint the hook could not deliver becomes an approximate label
+  on the newest snapshot from before it was asked for, so restoring to it brings back what the
+  command then changed.

@@ -19,9 +19,14 @@ extension Journal {
     }
 
     /// Starts a run. If an earlier run left a sign of life, records the time since then as a gap
-    /// and returns it (`stopped` after a clean stop, `crashed` otherwise).
+    /// and returns it (`stopped` after a clean stop, `crashed` otherwise). `afterRecovery`: the
+    /// history was just restored from a backup, so the gap (from the backup's last sign of life)
+    /// is `recovered`: what was recorded in it is lost.
+    ///
+    /// Only the start of an agent process (or a recovery) calls this: a Mac that sleeps with the agent
+    /// running has no gap, since the same process keeps watching (FSEvents catches up at wake).
     @discardableResult
-    public func beginRun() async throws -> Gap? {
+    public func beginRun(afterRecovery: Bool = false) async throws -> Gap? {
         let now = DatabaseTime.nanoseconds(clock.now())
         return try await withWriter { db in
             func value(_ key: String) throws -> Int64? {
@@ -31,7 +36,7 @@ extension Journal {
             let start = try cleanStop ?? value(RunKey.lastAlive)
             var gap: Gap?
             if let start {
-                let kind: Gap.Kind = cleanStop != nil ? .stopped : .crashed
+                let kind: Gap.Kind = afterRecovery ? .recovered : cleanStop != nil ? .stopped : .crashed
                 let startedAt = min(start, now)  // a clock that went backwards leaves an empty gap
                 try db.execute(sql: "INSERT INTO gaps (started_at, ended_at, kind) VALUES (?, ?, ?)",
                                arguments: [startedAt, now, kind.rawValue])
@@ -74,18 +79,20 @@ extension Journal {
         }
     }
 
-    /// Every recorded gap, oldest first.
+    /// Every recorded gap (the agent's and every folder's), oldest first.
     public func gaps() async throws -> [Gap] {
         try await withReader { try Gap.fetchAll($0, sql: "SELECT * FROM gaps ORDER BY started_at, id") }
     }
 
-    /// The gap containing `date`, if the agent was not running then.
-    public func gap(containing date: Date) async throws -> Gap? {
+    /// The gap containing `date`, if the agent was not running then (or, with `folder`, that folder
+    /// was not watched).
+    public func gap(containing date: Date, folder: FolderID? = nil) async throws -> Gap? {
         let time = DatabaseTime.nanoseconds(date)
         return try await withReader {
             try Gap.fetchOne($0, sql: """
-                SELECT * FROM gaps WHERE ended_at >= ? AND started_at <= ? ORDER BY ended_at LIMIT 1
-                """, arguments: [time, time])
+                SELECT * FROM gaps WHERE ended_at >= ? AND started_at <= ? AND (folder_id IS NULL OR folder_id = ?)
+                ORDER BY ended_at LIMIT 1
+                """, arguments: [time, time, folder])
         }
     }
 
@@ -93,7 +100,7 @@ extension Journal {
     /// gap, and the state that would be restored (the newest snapshot at or before `date`, taken
     /// before the gap began). Nil when `date` is outside every gap.
     public func gapNotice(at date: Date, folder: FolderID) async throws -> GapNotice? {
-        guard let gap = try await gap(containing: date) else { return nil }
+        guard let gap = try await gap(containing: date, folder: folder) else { return nil }
         return GapNotice(gap: gap, restoredSnapshot: try await snapshot(at: date, folder: folder))
     }
 
@@ -114,7 +121,12 @@ public struct GapNotice: Sendable, Equatable {
     public var message: String {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime]
-        let why = gap.kind == .crashed ? "was not running (it stopped unexpectedly)" : "was not running"
+        let why = switch gap.kind {
+        case .crashed: "was not running (it stopped unexpectedly)"
+        case .stopped: "was not running"
+        case .recovered: "lost what it recorded (its history was damaged and restored from a backup)"
+        case .unwatched: "was not watching this folder"
+        }
         let state = restoredSnapshot.map { "the folder as last recorded at \(formatter.string(from: $0.createdAt))" }
             ?? "nothing: no state was recorded before then"
         return """

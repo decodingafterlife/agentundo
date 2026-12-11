@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// What one cleanup pass did.
@@ -12,6 +13,8 @@ public struct CleanupReport: Sendable, Equatable {
     /// Queued copies kept because an entry refers to them again, or a folder copy that is not empty.
     public var keptCopies: [String] = []
     public var copies = CopyCheck()
+    /// Unwatched folders whose history had all expired: forgotten, their emptied store folders removed.
+    public var forgottenFolders: [String] = []
 }
 
 extension SnapshotStore {
@@ -42,6 +45,11 @@ extension SnapshotStore {
             // Only kept copies left: their rows are gone too, so this ends; guard against a loop anyway.
             if batch.deleted == 0 && batch.kept.isEmpty { break }
         }
+        report.forgottenFolders = prune.forgottenFolders
+        if !prune.forgottenFolders.isEmpty {
+            let root = layout.root
+            try await StoreFiles.perform { Self.removeEmptyFolderDirectoriesBlocking(prune.forgottenFolders, root: root) }
+        }
         report.copies = try await journal.checkCopies(layout)
         if !report.copies.missing.isEmpty || !report.copies.damaged.isEmpty {
             try await journal.raiseAlert(.missingCopies, details: [
@@ -51,5 +59,18 @@ extension SnapshotStore {
             ])
         }
         return report
+    }
+
+    /// Removes the store folders of forgotten folders, and the empty snapshot folders in them, with
+    /// `rmdir` only: anything still holding a file stays (and is reported by the startup check).
+    static func removeEmptyFolderDirectoriesBlocking(_ uuids: [String], root: String) {
+        for uuid in uuids where UUID(uuidString: uuid) != nil {
+            let folder = URL(fileURLWithPath: root).appendingPathComponent(uuid, isDirectory: true)
+            let inside = (try? FileManager.default.subpathsOfDirectory(atPath: folder.path)) ?? []
+            for path in inside.sorted(by: { $0.split(separator: "/").count > $1.split(separator: "/").count }) {
+                rmdir(folder.appendingPathComponent(path).path)  // fails, harmlessly, unless empty
+            }
+            rmdir(folder.path)
+        }
     }
 }

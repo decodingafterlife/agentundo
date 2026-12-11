@@ -36,7 +36,9 @@ enum HistorySchema {
               id INTEGER PRIMARY KEY,
               uuid TEXT NOT NULL UNIQUE,
               path TEXT NOT NULL,
-              root_key TEXT NOT NULL UNIQUE,
+              -- Unique among watched folders (index below): an unwatched folder keeps its row while its
+              -- history lasts, and another folder may be watched at its path meanwhile.
+              root_key TEXT NOT NULL,
               -- The folder itself (its inode on the store's volume): a different folder at the same
               -- path is not this one.
               root_inode INTEGER,
@@ -47,8 +49,13 @@ enum HistorySchema {
               added_at INTEGER NOT NULL,
               ignore_rules TEXT NOT NULL,
               paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
-              last_event_id INTEGER
+              last_event_id INTEGER,
+              -- Set by unwatch, which supersedes every current entry at this time: the history then
+              -- expires with the normal retention. Watching the same folder again (same root inode)
+              -- before that clears it and reattaches the history.
+              unwatched_at INTEGER
             ) STRICT;
+            CREATE UNIQUE INDEX folders_watched_root ON folders(root_key) WHERE unwatched_at IS NULL;
 
             CREATE TABLE snapshots (
               id INTEGER PRIMARY KEY,
@@ -56,7 +63,7 @@ enum HistorySchema {
               folder_id INTEGER REFERENCES folders(id) ON DELETE RESTRICT,
               created_at INTEGER NOT NULL,
               trigger TEXT NOT NULL CHECK (trigger IN
-                ('baseline', 'change', 'checkpoint', 'before_restore', 'missed_checkpoint', 'rescan', 'restore')),
+                ('baseline', 'change', 'checkpoint', 'before_restore', 'rescan', 'restore')),
               label TEXT,
               session_id TEXT,
               agent TEXT
@@ -134,17 +141,36 @@ enum HistorySchema {
               directories TEXT NOT NULL
             ) STRICT;
 
-            -- Times the agent was not running, from its last sign of life (a heartbeat about once a
-            -- minute, or a clean stop) to its next start. Changes made then were found afterwards,
-            -- without their intermediate versions; a restore to a time inside a gap warns about it.
+            -- Times changes were not recorded as they happened: the agent was not running (from its last
+            -- sign of life, a heartbeat about once a minute or a clean stop, to its next start), history
+            -- was lost to a damaged database ('recovered': from the restored backup's last sign of life),
+            -- or one folder was not watched ('unwatched', with folder_id). Changes made then were found
+            -- afterwards, without their intermediate versions; a restore to a time inside a gap warns.
             CREATE TABLE gaps (
               id INTEGER PRIMARY KEY,
               started_at INTEGER NOT NULL,
               ended_at INTEGER NOT NULL,
-              kind TEXT NOT NULL CHECK (kind IN ('stopped', 'crashed')),
-              CHECK (ended_at >= started_at)
+              kind TEXT NOT NULL CHECK (kind IN ('stopped', 'crashed', 'recovered', 'unwatched')),
+              folder_id INTEGER REFERENCES folders(id) ON DELETE CASCADE,
+              CHECK (ended_at >= started_at),
+              CHECK ((kind = 'unwatched') = (folder_id IS NOT NULL))
             ) STRICT;
             CREATE INDEX gaps_by_end ON gaps(ended_at);
+
+            -- Checkpoints the hook could not deliver (the agent did not answer), found later in its spool.
+            -- By then the command has usually run, so no snapshot is taken: the checkpoint labels the
+            -- newest snapshot of the folder at or before the time it was asked for (approximate: later
+            -- changes made before the command ran are not in it). gap_id: that time was in a gap.
+            CREATE TABLE checkpoint_labels (
+              id INTEGER PRIMARY KEY,
+              snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+              label TEXT NOT NULL,
+              session_id TEXT,
+              requested_at INTEGER NOT NULL,
+              approximate INTEGER NOT NULL DEFAULT 1 CHECK (approximate IN (0, 1)),
+              gap_id INTEGER REFERENCES gaps(id) ON DELETE SET NULL
+            ) STRICT;
+            CREATE INDEX checkpoint_labels_by_snapshot ON checkpoint_labels(snapshot_id);
 
             -- Store copies no entry refers to any more, recorded in the transaction that removed the
             -- entries and deleted by the cleanup job afterwards.

@@ -233,15 +233,12 @@ struct JournalTests {
             try await journal.record(SnapshotDraft(folderID: 999, trigger: .change, entries: [file("a")]))
         }
         await #expect(throws: Journal.Problem.self) {
-            try await journal.record(SnapshotDraft(folderID: nil, trigger: .missedCheckpoint, entries: [file("a")]))
+            try await journal.record(SnapshotDraft(folderID: nil, trigger: .checkpoint, entries: [file("a")]))
         }
         let counts = try await journal.withReader { db in
             try [Int.fetchOne(db, sql: "SELECT count(*) FROM snapshots")!, Int.fetchOne(db, sql: "SELECT count(*) FROM entries")!]
         }
         #expect(counts == [0, 0])
-        // A missed checkpoint whose folder is unknown has no folder and no entries.
-        try await journal.record(SnapshotDraft(folderID: nil, trigger: .missedCheckpoint, label: "Bash: rm -rf x",
-                                               sessionID: "s", entries: []))
     }
 
     @Test("an agent session's changes come back in order")

@@ -8,6 +8,22 @@ public enum AgentCallError: Error, Equatable, Sendable {
     case timedOut
     /// The proxy did not conform to the interface (a programming error).
     case badProxy
+    /// The agent answered with an error (including a protocol mismatch).
+    case agent(AgentError)
+    /// The reply could not be decoded.
+    case badReply
+}
+
+extension AgentCallError: CustomStringConvertible {
+    public var description: String {
+        switch self {
+        case .unavailable: "the background agent is not running or not reachable"
+        case .timedOut: "the background agent did not answer in time"
+        case .badProxy: "internal error: unusable connection to the agent"
+        case .agent(let error): error.description
+        case .badReply: "the background agent sent a reply this program cannot read"
+        }
+    }
 }
 
 /// Calls the agent over XPC with a hard deadline.
@@ -29,6 +45,28 @@ public struct AgentClient: Sendable {
 
     public func ping(timeout: Duration) async throws(AgentCallError) -> String {
         try await call(timeout: timeout) { agent, reply in agent.ping(withReply: reply) }
+    }
+
+    /// Sends one request. An agent too old to know `call` closes the connection; if it still answers
+    /// `ping`, that is reported as a protocol mismatch with its version, not as "not running".
+    public func request(_ call: AgentCall, timeout: Duration) async throws(AgentCallError) -> AgentResponse {
+        let data: Data
+        do { data = try AgentProtocol.encode(AgentRequest(call)) } catch { throw .badReply }
+        let replyData: Data
+        do {
+            replyData = try await self.call(timeout: timeout) { agent, reply in agent.call(data, withReply: reply) }
+        } catch .unavailable {
+            if let version = try? await ping(timeout: timeout) {
+                throw .agent(.protocolMismatch(agent: 0, client: AgentProtocol.version, agentVersion: version))
+            }
+            throw .unavailable
+        }
+        let reply: AgentReply
+        do { reply = try AgentProtocol.decode(AgentReply.self, from: replyData) } catch { throw .badReply }
+        switch reply.result {
+        case .success(let response): return response
+        case .failure(let error): throw .agent(error)
+        }
     }
 
     func call<T: Sendable>(

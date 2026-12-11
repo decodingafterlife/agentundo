@@ -28,6 +28,12 @@ package struct WatcherTestHooks: Sendable {
 /// - A folder gone from its path is marked missing (an alert, its history kept, nothing recorded as
 ///   deleted) and looked for again regularly; a different folder at the path is never taken for it.
 /// - A capture that fails keeps its changes and is retried later; nothing is dropped.
+/// - Each folder is on its own: one that cannot be started, read or recorded gets its own status and
+///   retries, and never stops the others.
+/// - A folder macOS does not let the agent read (privacy settings, or its permissions) is marked
+///   `accessDenied` (an alert, nothing recorded, never taken for deleted) and checked again. The
+///   check runs on its own queue: the first read of a protected folder waits for the user to answer
+///   the privacy dialog, and the store's queue must not wait with it.
 public actor Watcher {
     public enum State: Sendable, Equatable {
         case watching
@@ -36,6 +42,8 @@ public actor Watcher {
         case missing
         /// Another folder is at the path. It is not watched in its place.
         case replaced
+        /// macOS refuses to let the agent read the folder (privacy settings or permissions).
+        case accessDenied
         /// Recording failed; it is retried.
         case failing(String)
     }
@@ -55,6 +63,7 @@ public actor Watcher {
     private let timing: WatchTiming
     private let hooks: WatcherTestHooks
     private var watches: [FolderID: FolderWatch] = [:]
+    private var failureHandler: (@Sendable (any Error) async -> Void)?
     private var nextFlushToken: UInt64 = 0
     private var flushWaiters: [UInt64: (folder: FolderID, continuation: CheckedContinuation<Void, Never>)] = [:]
 
@@ -68,6 +77,9 @@ public actor Watcher {
         var recheck: Task<Void, Never>?
         var capture: Task<Void, Never>?
         var failures = 0
+        /// Nothing was recorded for the folder yet (its baseline was interrupted): the first full
+        /// rescan records a baseline.
+        var needsBaseline = false
     }
 
     public init(store: SnapshotStore, source: any FileEventSource = FSEventsSource(), timing: WatchTiming = .standard) {
@@ -86,10 +98,83 @@ public actor Watcher {
     // MARK: Starting and stopping
 
     /// Starts watching every recorded folder: resumes from its saved event ID where possible,
-    /// rescans it otherwise.
+    /// rescans it otherwise. A folder that fails to start is marked failing and retried; the others
+    /// start regardless. Throws only if the folder list cannot be read.
     public func start() async throws {
         for folder in try await journal.folders() where watches[folder.id] == nil {
+            do {
+                try await startWatching(folder, isNew: false)
+            } catch {
+                watcherLog.error("a watched folder could not be started: \(String(describing: error), privacy: .public)")
+                await reportFailure(error)
+                markStartFailed(folder, error)
+            }
+        }
+    }
+
+    /// Called with every error recording or watching runs into (after the watcher's own handling),
+    /// so the agent can tell a damaged database from a folder problem.
+    public func setFailureHandler(_ handler: @escaping @Sendable (any Error) async -> Void) {
+        failureHandler = handler
+    }
+
+    private func reportFailure(_ error: any Error) async {
+        await failureHandler?(error)
+    }
+
+    /// Every watched folder's status.
+    public func statuses() -> [FolderID: Status] {
+        watches.mapValues(\.status)
+    }
+
+    /// Keeps a failed folder's status without starting another retry loop (one is running).
+    private func markStartFailedStatus(_ folder: Folder, _ error: any Error) {
+        let retry = watches[folder.id]?.recheck
+        markStartFailed(folder, error, retrying: false)
+        watches[folder.id]?.recheck = retry
+    }
+
+    private func markStartFailed(_ folder: Folder, _ error: any Error, retrying: Bool = true) {
+        if watches[folder.id] == nil {
+            // Only the status and the retry are needed until it starts; rules that do not parse
+            // (the start failed on them) are replaced by none for that.
+            guard let rules = (try? IgnoreRules(folder.ignoreRules, caseSensitive: folder.caseSensitive))
+                    ?? (try? IgnoreRules("", caseSensitive: folder.caseSensitive)) else { return }
+            watches[folder.id] = FolderWatch(folder: folder, batch: WatchBatch(folderPath: folder.path, rules: rules,
+                                                                                timing: timing),
+                                             status: Status(state: .watching))
+        }
+        stopStream(folder.id)
+        watches[folder.id]?.status.state = .failing(String(describing: error))
+        guard retrying else { return }
+        let delays = timing.retryDelays.isEmpty ? [Duration.seconds(300)] : timing.retryDelays
+        watches[folder.id]?.recheck = Task { [weak self] in
+            for attempt in 0... {
+                do { try await Task.sleep(for: delays[min(attempt, delays.count - 1)]) } catch { return }
+                guard let self else { return }
+                if await self.retryStart(folder.id) { return }
+            }
+        }
+    }
+
+    /// Returns true when the folder is watched again (or no longer needs retrying).
+    private func retryStart(_ id: FolderID) async -> Bool {
+        guard watches[id] != nil else { return true }
+        do {
+            guard let folder = try await journal.folder(id), folder.unwatchedAt == nil else {
+                watches[id] = nil
+                return true
+            }
+            watches[id] = nil
             try await startWatching(folder, isNew: false)
+            return true
+        } catch {
+            watcherLog.error("a watched folder still cannot be started: \(String(describing: error), privacy: .public)")
+            await reportFailure(error)
+            if let folder = try? await journal.folder(id) {
+                markStartFailedStatus(folder, error)
+            }
+            return false
         }
     }
 
@@ -104,15 +189,49 @@ public actor Watcher {
     }
 
     /// Records every pending change, then stops watching. The agent calls `Journal.endRun` after it.
-    public func stop() async {
-        for id in watches.keys.sorted() {
-            do { try await flush(folder: id) } catch {
-                // Not recorded now: the next start finds these changes by replay or rescan.
-                watcherLog.error("pending changes not recorded at stop: \(String(describing: error), privacy: .public)")
-            }
-        }
+    /// With a `deadline`, folders not flushed by then are left: the next start finds their changes by
+    /// replay or rescan (their saved event IDs predate them). Without `flush` (the database is
+    /// damaged), nothing is recorded.
+    public func stop(deadline: Duration? = nil, flush shouldFlush: Bool = true) async {
+        if shouldFlush { await flushAll(deadline: deadline) }
         for id in Array(watches.keys) { stopWatching(id) }
         watches = [:]
+    }
+
+    /// Records every folder's pending changes, giving up after `deadline` (before sleep and stop).
+    public func flushAll(deadline: Duration? = nil) async {
+        let ids = watches.keys.sorted()
+        let work = Task {
+            for id in ids {
+                do { try await self.flush(folder: id) } catch {
+                    // Not recorded now: found later by replay or rescan.
+                    watcherLog.error("pending changes not recorded: \(String(describing: error), privacy: .public)")
+                }
+            }
+        }
+        guard let deadline else { return await work.value }
+        let timer = Task { try? await Task.sleep(for: deadline) }
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await work.value }
+            group.addTask { await timer.value }
+            await group.next()
+            timer.cancel()
+            group.cancelAll()
+        }
+    }
+
+    /// Stops watching a folder and lets its history expire (`SnapshotStore.unwatch`); its pending
+    /// changes are recorded first.
+    @discardableResult
+    public func unwatch(folder id: FolderID) async throws -> Date {
+        if watches[id] != nil {
+            do { try await flush(folder: id) } catch {
+                watcherLog.error("pending changes not recorded at unwatch: \(String(describing: error), privacy: .public)")
+            }
+            stopWatching(id)
+            watches[id] = nil
+        }
+        return try await store.unwatch(folder: id)
     }
 
     /// Records the folder's changes now: every event that already happened is collected first
@@ -181,6 +300,7 @@ public actor Watcher {
             watches[folder.id] = watch
             return
         }
+        if !isNew, try await !journal.hasSnapshots(folder: folder.id) { watch.needsBaseline = true }
         watches[folder.id] = watch
         switch try await rootState(of: folder) {
         case .present: break
@@ -189,6 +309,10 @@ public actor Watcher {
             return
         case .replaced:
             await markReplaced(folder.id)
+            return
+        }
+        if try await !FolderAccess.canRead(folder.path) {
+            await markAccessDenied(folder.id)
             return
         }
         try await subscribe(folder.id, isNew: isNew)
@@ -358,7 +482,15 @@ public actor Watcher {
             return
         } catch {
             watcherLog.error("recording changes failed: \(String(describing: error), privacy: .private)")
+            await reportFailure(error)
             guard watches[id] != nil else { return }
+            if case StoreFiles.Problem.system(_, _, let code) = error, code == EPERM || code == EACCES,
+               let path = watches[id]?.folder.path, (try? await FolderAccess.canRead(path)) == false {
+                watches[id]?.batch.restore(flush, at: .now)
+                watches[id]?.capture = nil
+                await markAccessDenied(id)
+                return
+            }
             watches[id]?.batch.restore(flush, at: .now)
             watches[id]?.status.state = .failing(String(describing: error))
             let failures = (watches[id]?.failures ?? 0) + 1
@@ -393,7 +525,10 @@ public actor Watcher {
         if let reason = flush.fullRescan {
             watcherLog.notice("rescanning a watched folder: \(reason, privacy: .public)")
             let uuid = source.deviceUUID(of: folder.path)
-            _ = try await store.rescan(folder: id, eventID: flush.eventID, deviceUUID: uuid)
+            let baseline = watches[id]?.needsBaseline == true
+            _ = try await store.rescan(folder: id, eventID: flush.eventID, deviceUUID: uuid,
+                                       trigger: baseline ? .baseline : .rescan)
+            watches[id]?.needsBaseline = false
             watches[id]?.folder.deviceUUID = uuid
             watches[id]?.status.fullRescans += 1
         } else if !flush.paths.isEmpty {
@@ -464,6 +599,19 @@ public actor Watcher {
         scheduleRecheck(id)
     }
 
+    private func markAccessDenied(_ id: FolderID) async {
+        guard let folder = watches[id]?.folder else { return }
+        if watches[id]?.status.state != .accessDenied {
+            watcherLog.error("macOS does not let AgentUndo read a watched folder: \(folder.path, privacy: .private)")
+            do { try await journal.raiseAlert(.folderAccessDenied, details: ["folder": folder.path]) } catch {
+                watcherLog.error("could not raise the access alert: \(String(describing: error), privacy: .public)")
+            }
+        }
+        stopStream(id)
+        watches[id]?.status.state = .accessDenied
+        scheduleRecheck(id)
+    }
+
     private func stopStream(_ id: FolderID) {
         for (token, waiter) in flushWaiters where waiter.folder == id {
             flushWaiters.removeValue(forKey: token)?.continuation.resume()
@@ -492,8 +640,9 @@ public actor Watcher {
     private func recheckRoot(_ id: FolderID) async -> Bool {
         guard let folder = watches[id]?.folder else { return true }
         do {
-            // Missing or replaced: still not ours; checked again later.
+            // Missing or replaced: still not ours; checked again later. Still unreadable: the same.
             guard try await rootState(of: folder) == .present else { return false }
+            guard try await FolderAccess.canRead(folder.path) else { return false }
         } catch {
             // Unknown is not "present": keep waiting and check again.
             watcherLog.error("could not check a watched folder: \(String(describing: error), privacy: .public)")

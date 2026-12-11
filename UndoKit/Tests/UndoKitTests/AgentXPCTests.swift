@@ -9,15 +9,27 @@ private final class TestListener: NSObject, NSXPCListenerDelegate {
     let listener = NSXPCListener.anonymous()
     private let exported: AgentXPCProtocol
 
+    private let interface: NSXPCInterface
+
     init(exporting exported: AgentXPCProtocol) {
         self.exported = exported
+        interface = AgentXPCInterface.make()
+        super.init()
+        listener.delegate = self
+        listener.resume()
+    }
+
+    /// Exports an object with another interface (an older agent).
+    init(exporting exported: AgentXPCProtocol, interface: NSXPCInterface) {
+        self.exported = exported
+        self.interface = interface
         super.init()
         listener.delegate = self
         listener.resume()
     }
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
-        connection.exportedInterface = AgentXPCInterface.make()
+        connection.exportedInterface = interface
         connection.exportedObject = exported
         connection.resume()
         return true
@@ -29,6 +41,12 @@ private final class TestListener: NSObject, NSXPCListenerDelegate {
 /// Never replies, to exercise the client deadline.
 private final class SilentService: NSObject, AgentXPCProtocol {
     func ping(withReply reply: @escaping @Sendable (String) -> Void) {}
+    func call(_ request: Data, withReply reply: @escaping @Sendable (Data) -> Void) {}
+}
+
+/// The interface of an agent built before `call` existed: only `ping`.
+@objc private protocol OldAgentXPC {
+    func ping(withReply reply: @escaping @Sendable (String) -> Void)
 }
 
 @Suite("Agent XPC")
@@ -50,6 +68,39 @@ struct AgentXPCTests {
         defer { listener.invalidate() }
         let version = try await AgentClient(endpoint: listener.endpoint).ping(timeout: .seconds(2))
         #expect(version == UndoKitInfo.version)
+    }
+
+    @Test("a request with another protocol version is refused with both versions, and nothing runs")
+    func protocolMismatch() async throws {
+        let service = AgentService()
+        let request = try AgentProtocol.encode(AgentRequest(.watch(path: "/nowhere"), protocolVersion: AgentProtocol.version + 1))
+        let data: Data = await withCheckedContinuation { continuation in
+            service.call(request) { continuation.resume(returning: $0) }
+        }
+        let reply = try AgentProtocol.decode(AgentReply.self, from: data)
+        #expect(reply.result == .failure(.protocolMismatch(agent: AgentProtocol.version,
+                                                           client: AgentProtocol.version + 1,
+                                                           agentVersion: UndoKitInfo.version)))
+        #expect(AgentError.protocolMismatch(agent: 1, client: 2, agentVersion: "1.0").description.contains("reinstall"))
+    }
+
+    @Test("an agent too old to have requests is reported as a version mismatch, not as not running")
+    func oldAgentIsMismatch() async throws {
+        let server = TestListener(exporting: AgentService(), interface: NSXPCInterface(with: OldAgentXPC.self))
+        let client = AgentClient(endpoint: server.listener.endpoint)
+        await #expect(throws: AgentCallError.agent(.protocolMismatch(agent: 0, client: AgentProtocol.version,
+                                                                    agentVersion: UndoKitInfo.version))) {
+            _ = try await client.request(.hello, timeout: .seconds(2))
+        }
+    }
+
+    @Test("requests round-trip; without an engine they are refused as not ready")
+    func requestWithoutEngine() async throws {
+        let server = TestListener(exporting: AgentService())
+        let client = AgentClient(endpoint: server.listener.endpoint)
+        await #expect(throws: AgentCallError.agent(.notReady(state: "no engine"))) {
+            _ = try await client.request(.status, timeout: .seconds(2))
+        }
     }
 
     @Test("a silent agent times out within the deadline")
