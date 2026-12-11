@@ -96,7 +96,7 @@ extension StoreFixture {
     }
 }
 
-@Suite("Restore", .temporaryAPFSVolume(sizeMegabytes: 300))
+@Suite("Restore", .temporaryAPFSVolume(sizeMegabytes: 300), .exclusiveTestWork)
 struct RestoreTests {
     @Test("an edited file gets back its bytes, mode, flags, dates (ns), xattrs and ACL; the restore can be undone")
     func editedFile() async throws {
@@ -300,7 +300,7 @@ struct RestoreTests {
         }
     }
 
-    @Test("SAFETY: a restore never reads, changes or deletes ignored paths, and keeps folders that hold them")
+    @Test("Rule 10: a restore never reads, changes or deletes ignored paths, and keeps folders that hold them")
     func rule10_restoreNeverTouchesIgnoredPaths() async throws {
         try await StoreFixture.with(files: ["a.txt": "a1", "node_modules/pkg/index.js": "v1"]) { fixture in
             let (folder, _) = try await fixture.store.watch(fixture.watched)
