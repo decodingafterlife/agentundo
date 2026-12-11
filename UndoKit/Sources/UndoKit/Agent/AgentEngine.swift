@@ -152,6 +152,11 @@ public actor AgentEngine {
             try await startup(reopen: reopen)
             state = .running
             engineLog.notice("engine running")
+        } catch let problem as DataFolder.Problem {
+            // Needs the user (a symlink or another user's folder at its path): retrying cannot help.
+            await tearDown(flush: false)
+            engineLog.fault("data folder unusable: \(problem.description, privacy: .private)")
+            state = .degraded(reason: problem.description, retrying: false)
         } catch let problem as Journal.OpenProblem {
             await tearDown(flush: false)
             engineLog.fault("history cannot be used: \(problem.description, privacy: .public)")

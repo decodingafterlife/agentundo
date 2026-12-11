@@ -42,6 +42,8 @@ public enum HistoryStartup {
         -> Outcome
     {
         let databaseURL = locations.databaseURL
+        let root = locations.root.path
+        try await Journal.onOpenQueue { try DataFolder.prepareBlocking(root) }
         var recovery: Recovery?
         let journal: Journal
         do {

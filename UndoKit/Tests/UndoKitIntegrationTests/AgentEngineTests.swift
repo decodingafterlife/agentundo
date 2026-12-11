@@ -192,6 +192,41 @@ struct AgentEngineTests {
         await restarted.stop()
     }
 
+    @Test("first start: the data folder is created owner-only; a symlink in its place is refused, never followed")
+    func firstStart() async throws {
+        let volume = try TemporaryAPFSVolume.requireCurrent()
+        let parent = try volume.makeScratchDirectory(named: "Application Support")
+        let root = parent.appendingPathComponent("AgentUndo", isDirectory: true)
+        let engine = AgentEngine(configuration: engineConfiguration(EngineLocations(root: root)))
+        await engine.start()
+        #expect(await engine.state == .running)
+        var info = stat()
+        #expect(lstat(root.path, &info) == 0)
+        #expect(info.st_mode & S_IFMT == S_IFDIR && info.st_mode & 0o777 == 0o700 && info.st_uid == getuid())
+        #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("history.sqlite").path))
+        await engine.stop()
+
+        // Already there with looser permissions: tightened.
+        let loose = parent.appendingPathComponent("Loose", isDirectory: true)
+        #expect(mkdir(loose.path, 0o755) == 0)
+        let tightened = AgentEngine(configuration: engineConfiguration(EngineLocations(root: loose)))
+        await tightened.start()
+        #expect(await tightened.state == .running)
+        #expect(lstat(loose.path, &info) == 0 && info.st_mode & 0o777 == 0o700)
+        await tightened.stop()
+
+        // A symlink at the data folder's path: refused without retrying; nothing is written where it points.
+        let elsewhere = try volume.makeScratchDirectory(named: "elsewhere")
+        let linked = parent.appendingPathComponent("Linked", isDirectory: true)
+        #expect(symlink(elsewhere.path, linked.path) == 0)
+        let refused = AgentEngine(configuration: engineConfiguration(EngineLocations(root: linked)))
+        await refused.start()
+        guard case .degraded(let reason, let retrying) = await refused.state else { Issue.record("not degraded"); return }
+        #expect(!retrying && reason.contains("symbolic link"))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: elsewhere.path).isEmpty)
+        await refused.stop()
+    }
+
     @Test("a folder whose baseline was interrupted gets one at the next start")
     func interruptedBaseline() async throws {
         let volume = try TemporaryAPFSVolume.requireCurrent()
