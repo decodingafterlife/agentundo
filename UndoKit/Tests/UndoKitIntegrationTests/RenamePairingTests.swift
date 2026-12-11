@@ -83,7 +83,7 @@ func diskTree(_ root: String, rules: IgnoreRules) throws -> [String: EntryKind] 
     return result
 }
 
-@Suite("Renames and exact names in captures", .temporaryAPFSVolume(sizeMegabytes: 300), .exclusiveTestWork)
+@Suite("Renames and exact names in captures", .temporaryAPFSVolume(sizeMegabytes: 300))
 struct RenamePairingTests {
     @Test("a renamed file is a deletion with movedTo and a new entry with movedFrom, with its own new clone")
     func fileRename() async throws {

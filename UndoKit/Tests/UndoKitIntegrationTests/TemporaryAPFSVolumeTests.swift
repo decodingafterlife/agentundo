@@ -46,6 +46,22 @@ struct TemporaryAPFSVolumeTests {
         #expect(try Data(contentsOf: dir.appendingPathComponent("a.txt")) == Data("hello".utf8))
     }
 
+    @Test("every test on a temporary volume runs through the test gate, so disk-image work is never ungated")
+    func gated() async throws {
+        #expect(ExclusiveTestWork.isHeld)
+        try await ExclusiveTestWork.run { #expect(ExclusiveTestWork.isHeld) }  // reentrant: no deadlock
+    }
+
+    @Test("a test with its own volume trait gets its own volume, not the suite's",
+          .temporaryAPFSVolume(sizeMegabytes: 400))
+    func ownVolume() throws {
+        let volume = try TemporaryAPFSVolume.requireCurrent()
+        var info = statfs()
+        #expect(statfs(volume.root.path, &info) == 0)
+        #expect(Int64(info.f_blocks) * Int64(info.f_bsize) > 300 * 1_024 * 1_024)  // the suite's is 200 MB
+        #expect(ExclusiveTestWork.isHeld)
+    }
+
     @Test("clones work within the volume and fail with EXDEV across volumes")
     func cloneStaysOnVolume() throws {
         let volume = try TemporaryAPFSVolume.requireCurrent()
