@@ -73,3 +73,5 @@
   checkpoint from the Claude Code hook waits at most 100 ms; past that it is recorded and marked
   approximate in the timeline. A stop flushes the same way instead of waiting 300 ms. FSEvents
   latency is now 0.02 s.
+- Recording thousands of changed paths at once (an `npm install`) no longer takes minutes of CPU:
+  checking for deletions sorted the folder's whole history once per path.

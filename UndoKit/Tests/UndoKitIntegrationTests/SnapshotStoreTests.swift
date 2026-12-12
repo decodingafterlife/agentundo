@@ -7,6 +7,36 @@ import UndoTestSupport
 
 @Suite("Snapshot store", .temporaryAPFSVolume(sizeMegabytes: 300), .timeLimit(.minutes(5)))
 struct SnapshotStoreTests {
+    // MARK: Many paths in one capture
+
+    @Test("a capture of 3,000 paths records deletions once per root, not by sorting the history per path, and only below each root")
+    func manyRootsAndNeighbours() async throws {
+        try await StoreFixture.with(files: ["a/x": "x", "a-b": "sibling", "a.txt": "sibling", "keep.txt": "k"]) { fixture in
+            try await offPool {
+                for index in 0..<3_000 { try fixture.write("many/f\(index).txt", "\(index)") }
+            }
+            let (folder, _) = try await fixture.store.watch(fixture.watched)
+            try await offPool {
+                for index in 0..<3_000 where index % 3 == 0 { try remove(fixture.path("many/f\(index).txt")) }
+                try remove(fixture.path("a/x"))
+                guard rmdir(fixture.path("a")) == 0 else { throw POSIXError(.EIO) }
+            }
+            // As the watcher sends a batch: every path named, plus "a", whose neighbours "a-b" and
+            // "a.txt" sort between "a" and "a/x" by bytes and must not be taken for its contents.
+            let paths = (0..<3_000).map { "many/f\($0).txt" } + ["a"]
+            let start = ContinuousClock.now
+            let result = try await fixture.store.capture(folder: folder.id, paths: paths)
+            let elapsed = ContinuousClock.now - start
+            #expect(elapsed < .seconds(5) * timingSlack, "\(elapsed)")
+            #expect(result.deletionsRecorded == 1_000 + 2)
+            let tree = try await fixture.tree(folder.id, at: try #require(result.snapshot))
+            #expect(tree["a"] == nil && tree["a/x"] == nil)
+            #expect(tree["a-b"]?.kind == .file && tree["a.txt"]?.kind == .file && tree["keep.txt"]?.kind == .file)
+            #expect(tree["many/f0.txt"] == nil && tree["many/f1.txt"]?.kind == .file)
+            try await fixture.expectHistoryMatchesDisk(folder.id)
+        }
+    }
+
     // MARK: Baseline
 
     @Test("a baseline copies every file byte for byte and records the folder as it is")

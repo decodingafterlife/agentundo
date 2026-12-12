@@ -400,8 +400,9 @@ final class Copier {
     /// that was not found, unless it lies where the walk could not look, or is ignored now: changing
     /// the ignore rules never records deletions.
     private func recordDeletions(under rootKey: String?) {
-        for (key, entry) in job.current.sorted(by: { $0.key.utf8.lexicographicallyPrecedes($1.key.utf8) })
-        where entry.kind != .deleted && !seen.contains(key) {
+        for index in candidates(under: rootKey) {
+            let (key, entry) = sortedCurrent[index]
+            guard entry.kind != .deleted, !seen.contains(key) else { continue }
             if let rootKey, key != rootKey, !key.hasPrefix(rootKey + "/") { continue }
             if isBelowNotDescended(key) { continue }
             if (try? job.rules.isIgnored(entry.relativePath, isDirectory: entry.kind == .dir)) != false { continue }
@@ -409,6 +410,29 @@ final class Copier {
             outcome.deletionsRecorded += 1
             seen.insert(key)  // recorded once, even if a later root covers it again
         }
+    }
+
+    /// `job.current` in byte order of the keys, sorted once: a capture of thousands of paths looks
+    /// at each one's range instead of sorting the whole history per path (that took over a minute
+    /// for 3,000 paths).
+    private lazy var sortedCurrent: [(key: String, entry: Entry)] =
+        job.current.map { ($0.key, $0.value) }.sorted { $0.key.utf8.lexicographicallyPrecedes($1.key.utf8) }
+
+    /// Positions in `sortedCurrent` that may be `rootKey` or below it: from `rootKey` up to, not
+    /// including, `rootKey` followed by "0" (the byte after "/"). Names such as "a-b" or "a.txt" also
+    /// fall in that range for "a"; the caller checks the prefix.
+    private func candidates(under rootKey: String?) -> Range<Int> {
+        guard let rootKey else { return sortedCurrent.indices }
+        return firstIndex(notBefore: rootKey)..<firstIndex(notBefore: rootKey + "0")
+    }
+
+    private func firstIndex(notBefore key: String) -> Int {
+        var low = 0, high = sortedCurrent.count
+        while low < high {
+            let middle = (low + high) / 2
+            if sortedCurrent[middle].key.utf8.lexicographicallyPrecedes(key.utf8) { low = middle + 1 } else { high = middle }
+        }
+        return low
     }
 
     private func isBelowNotDescended(_ key: String) -> Bool {
