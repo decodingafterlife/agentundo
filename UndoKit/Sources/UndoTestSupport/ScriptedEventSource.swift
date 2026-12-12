@@ -25,6 +25,8 @@ public final class ScriptedEventSource: FileEventSource {
         /// Events that "happened" while nothing was subscribed, replayed to the next subscription
         /// that starts before them.
         var history: [FileEvent] = []
+        /// Flushes accepted but never completed, as when a marker's event is slow to arrive.
+        var withholdFlushes = false
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -41,6 +43,12 @@ public final class ScriptedEventSource: FileEventSource {
     public var currentID: UInt64 {
         get { state.withLock { $0.currentID } }
         set { state.withLock { $0.currentID = newValue } }
+    }
+
+    /// When true, flushes are accepted but `.flushed` never comes (a marker that does not arrive).
+    public var withholdFlushes: Bool {
+        get { state.withLock { $0.withholdFlushes } }
+        set { state.withLock { $0.withholdFlushes = newValue } }
     }
 
     /// The subscriptions made so far: folder path and the event ID each started after.
@@ -86,7 +94,7 @@ public final class ScriptedEventSource: FileEventSource {
         send(paths.map { FileEvent(path: $0.isEmpty ? folder : folder + "/" + $0, flags: flags, id: 0, inode: inode) })
     }
 
-    public func subscribe(to path: String, since: UInt64) throws -> FileEventSubscription {
+    public func subscribe(to path: String, since: UInt64, markers: String) throws -> FileEventSubscription {
         let (deliveries, continuation) = AsyncStream.makeStream(of: FileEventDelivery.self)
         let key = state.withLock { state in
             let key = state.nextSubscriber
@@ -105,7 +113,10 @@ public final class ScriptedEventSource: FileEventSource {
             removed?.continuation.finish()
         }
         return FileEventSubscription(deliveries: deliveries, flush: { [state] token in
-            guard let subscriber = state.withLock({ $0.subscribers[key] }) else { return false }
+            guard let (subscriber, withhold) = state.withLock({ state in
+                state.subscribers[key].map { ($0, state.withholdFlushes) }
+            }) else { return false }
+            if withhold { return true }
             if case .enqueued = subscriber.continuation.yield(.flushed(token)) { return true }
             return false
         }, cancel: remove)

@@ -14,15 +14,18 @@ public struct WatchTiming: Sendable, Equatable {
     public var retryDelays: [Duration]
     /// How often a missing folder is looked for again.
     public var missingRecheck: Duration
+    /// How long a flush waits for its marker before recording what it has (`Watcher.flush`).
+    public var flushWait: Duration
 
     public init(quiet: Duration = .milliseconds(1500), maximumDelay: Duration = .seconds(10),
                 renameHold: Duration = .seconds(1), retryDelays: [Duration] = [.seconds(5), .seconds(30), .seconds(300)],
-                missingRecheck: Duration = .seconds(60)) {
+                missingRecheck: Duration = .seconds(60), flushWait: Duration = .seconds(2)) {
         self.quiet = quiet
         self.maximumDelay = maximumDelay
         self.renameHold = renameHold
         self.retryDelays = retryDelays
         self.missingRecheck = missingRecheck
+        self.flushWait = flushWait
     }
 
     public static let standard = WatchTiming()

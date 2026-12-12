@@ -67,6 +67,10 @@ public actor AgentEngine {
         public var tickInterval: Duration
         public var heartbeatInterval: Duration
         public var startRetryDelays: [Duration]
+        /// How long a checkpoint from the hook (one with a session) waits for the changes made just
+        /// before it, so the hook's 150 ms budget holds; past it the checkpoint is recorded as
+        /// approximate. Other checkpoints wait `WatchTiming.flushWait`.
+        public var hookFlushWait: Duration
         /// How long a stop may spend recording pending changes.
         public var stopFlushDeadline: Duration
         /// How long recording pending changes may take before sleep.
@@ -84,7 +88,7 @@ public actor AgentEngine {
                     heartbeatInterval: Duration = .seconds(60),
                     startRetryDelays: [Duration] = [.seconds(5), .seconds(30), .seconds(300)],
                     stopFlushDeadline: Duration = .seconds(10), sleepFlushDeadline: Duration = .seconds(5),
-                    repeatedCorruptionWindow: TimeInterval = 3600,
+                    repeatedCorruptionWindow: TimeInterval = 3600, hookFlushWait: Duration = .milliseconds(100),
                     license: @escaping @Sendable () async -> LicenseStatus = { .noKey }, refusal: String? = nil) {
             self.locations = locations
             self.clock = clock
@@ -95,6 +99,7 @@ public actor AgentEngine {
             self.heartbeatInterval = heartbeatInterval
             self.startRetryDelays = startRetryDelays
             self.stopFlushDeadline = stopFlushDeadline
+            self.hookFlushWait = hookFlushWait
             self.sleepFlushDeadline = sleepFlushDeadline
             self.repeatedCorruptionWindow = repeatedCorruptionWindow
             self.license = license
@@ -334,11 +339,8 @@ public actor AgentEngine {
             // If the stop does not finish, the next start's crash gap begins here.
             try? await journal.heartbeat()
             if let watcher {
-                // FSEvents' flush delivers only what its daemon already has: a change made just before
-                // the signal may reach it a moment later. Flush, wait briefly, flush again while
-                // stopping. (Anything later still is replayed or rescanned at the next start.)
-                await watcher.flushAll(deadline: configuration.stopFlushDeadline)
-                try? await Task.sleep(for: .milliseconds(300))
+                // Each folder's flush waits for its marker, so a change made just before the signal
+                // is recorded too (anything later is replayed or rescanned at the next start).
                 await watcher.stop(deadline: configuration.stopFlushDeadline)
             }
             watcher = nil
@@ -445,12 +447,15 @@ public actor AgentEngine {
             return .restoreResult(try await confirmRestore(confirm, watcher: watcher))
         case .checkpoint(let path, let label, let sessionID, let agent):
             let (folder, _) = try await resolve(path, journal: journal)
-            do { try await watcher.flush(folder: folder.id) } catch {
+            var complete = false
+            do {
+                complete = try await watcher.flush(folder: folder.id, wait: sessionID != nil ? configuration.hookFlushWait : nil)
+            } catch {
                 // Recorded later by the watcher; the checkpoint still marks this moment.
                 engineLog.error("changes not recorded before a checkpoint: \(String(describing: error), privacy: .public)")
             }
             return .checkpoint(Self.info(try await store.checkpoint(folder: folder.id, label: label, sessionID: sessionID,
-                                                                   agent: agent)))
+                                                                   agent: agent, approximate: !complete)))
         case .ignoreRules(let id):
             guard let folder = try await journal.folder(id) else { throw AgentError.notFound("folder \(id)") }
             return .ignoreRules(folder.ignoreRules)
@@ -699,7 +704,8 @@ public actor AgentEngine {
 
     static func info(_ snapshot: Snapshot) -> SnapshotInfo {
         SnapshotInfo(id: snapshot.id, folderID: snapshot.folderID, createdAt: snapshot.createdAt,
-                     trigger: snapshot.trigger.rawValue, label: snapshot.label, sessionID: snapshot.sessionID)
+                     trigger: snapshot.trigger.rawValue, label: snapshot.label, sessionID: snapshot.sessionID,
+                     approximate: snapshot.approximate)
     }
 
     static func agentError(_ error: any Error) -> AgentError {

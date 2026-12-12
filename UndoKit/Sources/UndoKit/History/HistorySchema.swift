@@ -9,6 +9,7 @@ enum HistorySchema {
     static var migrator: DatabaseMigrator {
         var migrator = DatabaseMigrator()
         migrator.registerMigration("v1", migrate: v1)
+        migrator.registerMigration("v2", migrate: v2)
         return migrator
     }
 
@@ -24,7 +25,15 @@ enum HistorySchema {
         static let entriesByStoredPath = "entries_by_stored_path"
     }
 
-    private static func v1(_ db: Database) throws {
+    /// A checkpoint whose flush gave up waiting for the changes made just before it (the hook's
+    /// short budget) is marked approximate: those changes may be in the next snapshot instead.
+    private static func v2(_ db: Database) throws {
+        try db.execute(sql: """
+            ALTER TABLE snapshots ADD COLUMN approximate INTEGER NOT NULL DEFAULT 0 CHECK (approximate IN (0, 1))
+            """)
+    }
+
+    static func v1(_ db: Database) throws {
         try db.execute(sql: "PRAGMA application_id = \(applicationID)")
         try db.execute(sql: """
             CREATE TABLE meta (

@@ -12,9 +12,12 @@ private final class EngineProcess: @unchecked Sendable {
     private let queue = DispatchQueue(label: "AgentProcessTests.output")
     private var output = ""
 
-    init(_ arguments: [String]) throws {
+    init(_ arguments: [String], environment: [String: String] = [:]) throws {
         process.executableURL = URL(fileURLWithPath: try helperPath())
         process.arguments = arguments
+        if !environment.isEmpty {
+            process.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 }
+        }
         process.standardOutput = pipe
         // At end of file the handler is called again and again with no data (measured: 2 million
         // calls in 2 s, a whole core) until it is removed. Removed there, and the object is not kept
@@ -88,6 +91,7 @@ struct AgentProcessTests {
         #expect(status == 0)
         #expect(engine.text.contains("STOPPED-CLEAN"))
         #expect(elapsed < .seconds(10))
+        print("SIGTERM to exit, with the stop's marker flush: \(elapsed)")
 
         let startup = try await HistoryStartup.open(locations: fixture.locations, clock: SystemWallClock())
         let journal = startup.journal
@@ -131,6 +135,63 @@ struct AgentProcessTests {
         #expect(used < 0.01 * timingSlack)  // 0.1% of 10 s
         kill(engine.process.processIdentifier, SIGTERM)
         #expect(try await engine.exitStatus(within: .seconds(20)) == 0)
+    }
+
+    @Test("measurement (UNDO_MEASURE_CPU=1): engine CPU at rest and while 20,000 files are written, FSEvents latency 0.02 s and 0.05 s",
+          .enabled(if: ProcessInfo.processInfo.environment["UNDO_MEASURE_CPU"] == "1"))
+    func cpuByLatency() async throws {
+        for latency in ["0.02", "0.05"] {
+            let fixture = try StartupVolumeFixture()
+            defer { fixture.remove() }
+            try fixture.write("seed.txt", "seed")
+            let engine = try EngineProcess([fixture.locations.root.path, fixture.watched, "engine"],
+                                           environment: ["UNDO_TEST_FSEVENTS_LATENCY": latency])
+            defer { engine.kill9() }
+            try await engine.waitFor("RUNNING")
+            try await waitForRest(engine)
+            var before = try engine.cpuSeconds()
+            try await Task.sleep(for: .seconds(10))
+            let idle = try engine.cpuSeconds() - before
+
+            let watched = fixture.watched
+            before = try engine.cpuSeconds()
+            let start = ContinuousClock.now
+            try await offPool {
+                let block = [UInt8](repeating: 0x61, count: 1_024)
+                for directory in 0..<20 {
+                    let folder = watched + "/d\(directory)"
+                    guard mkdir(folder, 0o755) == 0 else { throw POSIXError(.EIO) }
+                    for index in 0..<1_000 {
+                        let fd = open(folder + "/f\(index).txt", O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+                        guard fd >= 0, Darwin.write(fd, block, block.count) == block.count else { throw POSIXError(.EIO) }
+                        close(fd)
+                    }
+                }
+            }
+            let written = ContinuousClock.now - start
+            let duringWrites = try engine.cpuSeconds() - before
+            try await waitForRest(engine)
+            let total = try engine.cpuSeconds() - before
+            kill(engine.process.processIdentifier, SIGTERM)
+            #expect(try await engine.exitStatus(within: .seconds(20)) == 0)
+            let journal = try await HistoryStartup.open(locations: fixture.locations, clock: SystemWallClock()).journal
+            let recorded = try await journal.history(of: "d19/f999.txt").count
+            try await journal.close()
+            print(String(format: "latency %@ s: at rest %.4f s CPU in 10 s; 20,000 files written in %.1f s: %.2f s CPU while writing, %.2f s until at rest again (last file recorded: %@)",
+                         latency, idle, Double(written.components.seconds) + Double(written.components.attoseconds) / 1e18,
+                         duringWrites, total, recorded == 1 ? "yes" : "no"))
+            #expect(recorded == 1)
+        }
+    }
+
+    /// Waits until a 2 s window costs the engine under 2 ms of CPU, for at most two minutes.
+    private func waitForRest(_ engine: EngineProcess) async throws {
+        for _ in 0..<60 {
+            let start = try engine.cpuSeconds()
+            try await Task.sleep(for: .seconds(2))
+            if try engine.cpuSeconds() - start < 0.002 { return }
+        }
+        Issue.record("the engine never came to rest")
     }
 
     @Test("the agent's process-wide policy never downloads iCloud placeholders")

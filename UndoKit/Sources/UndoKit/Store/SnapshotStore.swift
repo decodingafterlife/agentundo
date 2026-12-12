@@ -106,12 +106,14 @@ public actor SnapshotStore {
 
     /// Records a checkpoint: a snapshot marking this moment in the folder's timeline (labelled, for
     /// an agent session). The watcher flushes first, so it follows every change already made.
-    public func checkpoint(folder: FolderID, label: String?, sessionID: String?, agent: String?) async throws -> Snapshot {
+    public func checkpoint(folder: FolderID, label: String?, sessionID: String?, agent: String?,
+                           approximate: Bool = false) async throws -> Snapshot {
         try await serialized { store in
             let folder = try await store.folder(folder)
             let result = try await store.copyAndRecord(folder, scope: .paths([]), rules: try Self.rules(of: folder),
                                                        trigger: .checkpoint, label: label, sessionID: sessionID,
-                                                       agent: agent, eventID: nil, recordEmpty: true)
+                                                       agent: agent, eventID: nil, recordEmpty: true,
+                                                       approximate: approximate)
             guard let snapshot = result.snapshot else { throw Problem.unknownFolder(folder.id) }
             return snapshot
         }
@@ -224,7 +226,7 @@ public actor SnapshotStore {
     func copyAndRecord(_ folder: Folder, scope: CaptureScope, rules: IgnoreRules, trigger: SnapshotTrigger,
                        label: String?, sessionID: String?, agent: String?, eventID: UInt64?,
                        recordEmpty: Bool = false, finishesRestore: String? = nil,
-                       progress: CopyProgress? = nil) async throws
+                       progress: CopyProgress? = nil, approximate: Bool = false) async throws
         -> CaptureResult
     {
         let roots: [String]? = if case .paths(let paths) = scope { paths } else { nil }
@@ -254,7 +256,8 @@ public actor SnapshotStore {
             }
             let snapshot = try await journal.record(SnapshotDraft(
                 uuid: pending.uuid, folderID: folder.id, trigger: trigger, label: label, sessionID: sessionID,
-                agent: agent, entries: outcome.entries, lastEventID: eventID, finishesRestore: finishesRestore))
+                agent: agent, entries: outcome.entries, lastEventID: eventID, finishesRestore: finishesRestore,
+                approximate: approximate))
             return CaptureResult(snapshot: snapshot, outcome)
         } catch {
             // Best effort: if this fails too, the pending row stays and the startup check finishes it.

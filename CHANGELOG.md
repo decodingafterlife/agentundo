@@ -68,3 +68,8 @@
   spelling. The timeline lists gaps in recording while the folder was watched (a brief one as a
   restart) and a single file's versions; paths are listed in Finder's order. The dev install links
   the tool into ~/.local/bin. The Xcode build has no warnings.
+- Checkpoints include changes made just before them: each folder's event stream also watches a
+  marker folder, and a checkpoint waits for its own marker to come through (about 25 ms). A
+  checkpoint from the Claude Code hook waits at most 100 ms; past that it is recorded and marked
+  approximate in the timeline. A stop flushes the same way instead of waiting 300 ms. FSEvents
+  latency is now 0.02 s.

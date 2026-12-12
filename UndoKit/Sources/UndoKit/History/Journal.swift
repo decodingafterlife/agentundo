@@ -403,10 +403,10 @@ public actor Journal {
             let latest = try Int64.fetchOne(db, sql: "SELECT max(created_at) FROM snapshots") ?? .min
             let createdAt = max(DatabaseTime.nanoseconds(clock.now()), latest)
             try db.execute(sql: """
-                INSERT INTO snapshots (uuid, folder_id, created_at, trigger, label, session_id, agent)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO snapshots (uuid, folder_id, created_at, trigger, label, session_id, agent, approximate)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """, arguments: [draft.uuid, draft.folderID, createdAt, draft.trigger.rawValue,
-                                 draft.label, draft.sessionID, draft.agent])
+                                 draft.label, draft.sessionID, draft.agent, draft.approximate])
             let snapshotID = db.lastInsertedRowID
             try db.execute(sql: "DELETE FROM pending_snapshots WHERE uuid = ?", arguments: [draft.uuid])
             if let restore = draft.finishesRestore {

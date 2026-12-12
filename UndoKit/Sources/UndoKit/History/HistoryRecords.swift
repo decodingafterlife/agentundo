@@ -111,6 +111,8 @@ public struct Snapshot: Sendable, Equatable {
     public var label: String?
     public var sessionID: String?
     public var agent: String?
+    /// A checkpoint recorded without waiting for every change made just before it (see `v2`).
+    public var approximate = false
 }
 
 /// A checkpoint the hook could not deliver, recorded later from its spool as a label on the newest
@@ -194,9 +196,12 @@ public struct SnapshotDraft: Sendable, Equatable {
     public var lastEventID: UInt64?
     /// The pending restore this snapshot completes: its row is deleted in the same transaction.
     public var finishesRestore: String?
+    /// See `Snapshot.approximate`.
+    public var approximate: Bool
     public init(uuid: String = UUID().uuidString, folderID: FolderID?, trigger: SnapshotTrigger,
                 label: String? = nil, sessionID: String? = nil, agent: String? = nil, entries: [EntryDraft],
-                lastEventID: UInt64? = nil, finishesRestore: String? = nil) {
+                lastEventID: UInt64? = nil, finishesRestore: String? = nil, approximate: Bool = false) {
+        self.approximate = approximate
         self.lastEventID = lastEventID
         self.finishesRestore = finishesRestore
         self.uuid = uuid
@@ -297,6 +302,7 @@ extension Snapshot: FetchableRecord {
         label = row["label"]
         sessionID = row["session_id"]
         agent = row["agent"]
+        approximate = row["approximate"]
     }
 }
 

@@ -133,6 +133,7 @@ struct TimelineText {
                     + "  " + Format.ago(snapshot.createdAt, now: now).padding(toLength: 16, withPad: " ", startingAt: 0)
                     + Self.triggerName(snapshot.trigger)
                 if let label = snapshot.label { line += "  \"\(label)\"" }
+                if snapshot.approximate { line += "  (approximate: changes from its last moments may be in the next snapshot)" }
                 lines.append(line)
                 for missed in snapshot.missedCheckpoints {
                     lines.append("          missed checkpoint \"\(missed.label)\" requested \(Format.short(missed.requestedAt, timeZone: zone)) (approximate: the agent did not answer in time)")

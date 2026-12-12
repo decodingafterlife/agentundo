@@ -50,7 +50,10 @@ if point == "policy" {
     exit(0)
 }
 if point == "engine" {
-    let engine = AgentEngine(configuration: .init(locations: locations))
+    // UNDO_TEST_FSEVENTS_LATENCY: the FSEvents latency, for measurements that compare latencies.
+    let latency = ProcessInfo.processInfo.environment["UNDO_TEST_FSEVENTS_LATENCY"].flatMap(Double.init)
+    let engine = AgentEngine(configuration: .init(locations: locations,
+                                                  eventSource: latency.map { FSEventsSource(latency: $0) } ?? FSEventsSource()))
     // As in the agent: SIGTERM is handled by a dispatch source, never by the default action. On the
     // main queue: closures in top-level code are main-actor isolated, and Swift checks it.
     signal(SIGTERM, SIG_IGN)

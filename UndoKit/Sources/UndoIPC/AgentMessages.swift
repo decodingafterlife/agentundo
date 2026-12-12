@@ -214,9 +214,13 @@ public struct SnapshotInfo: Codable, Sendable, Equatable {
     public var sessionID: String?
     /// Checkpoints the hook could not deliver, recorded later as labels on this snapshot.
     public var missedCheckpoints: [MissedCheckpointInfo]
+    /// A checkpoint recorded without waiting for every change made just before it: those may be
+    /// in the next snapshot instead.
+    public var approximate: Bool
 
     public init(id: Int64, folderID: Int64?, createdAt: Date, trigger: String, label: String?, sessionID: String?,
-                missedCheckpoints: [MissedCheckpointInfo] = []) {
+                missedCheckpoints: [MissedCheckpointInfo] = [], approximate: Bool = false) {
+        self.approximate = approximate
         self.id = id
         self.folderID = folderID
         self.createdAt = createdAt

@@ -117,7 +117,7 @@ struct HistoryStartupTests {
         let again = try await Journal.open(at: temp.database, clock: clock, migrator: futureMigrator)
         #expect(try await again.integrityCheck() == ["ok"])
         let applied = try await again.withReader { try futureMigrator.appliedIdentifiers($0) }
-        #expect(applied == ["v1", "v999"])
+        #expect(applied == ["v1", "v2", "v999"])
         try await again.close()
     }
 
@@ -136,6 +136,31 @@ struct HistoryStartupTests {
         #expect(try sha256(temp.database) == before)
     }
 
+    @Test("v2: snapshots recorded under v1 read as exact after the migration; approximate ones are kept")
+    func approximateMigration() async throws {
+        let temp = try TemporaryLocations()
+        let clock = TestWallClock()
+        var v1Only = DatabaseMigrator()
+        v1Only.registerMigration("v1", migrate: HistorySchema.v1)
+        let old = try await Journal.open(at: temp.database, clock: clock, migrator: v1Only)
+        let folder = try await old.addFolder(path: "/nonexistent/project", caseSensitive: false)
+        let beforeID = try await old.withWriter { db in
+            try db.execute(sql: """
+                INSERT INTO snapshots (uuid, folder_id, created_at, trigger) VALUES ('S1', ?, 1, 'checkpoint')
+                """, arguments: [folder.id])
+            return db.lastInsertedRowID
+        }
+        try await old.close()
+
+        let journal = try await Journal.open(at: temp.database, clock: clock)
+        #expect(try await journal.snapshot(beforeID)?.approximate == false)
+        let marked = try await journal.record(SnapshotDraft(folderID: folder.id, trigger: .checkpoint, entries: [],
+                                                            approximate: true))
+        #expect(marked.approximate)
+        #expect(try await journal.snapshot(marked.id)?.approximate == true)
+        try await journal.close()
+    }
+
     @Test("a database with data is backed up before a new migration runs")
     func backupBeforeMigration() async throws {
         let temp = try TemporaryLocations()
@@ -145,17 +170,17 @@ struct HistoryStartupTests {
         try await v1.close()
 
         var next = HistorySchema.migrator
-        next.registerMigration("v2") { db in try db.execute(sql: "CREATE TABLE added_in_v2 (x INTEGER) STRICT") }
+        next.registerMigration("test-next") { db in try db.execute(sql: "CREATE TABLE added_next (x INTEGER) STRICT") }
         let migrated = try await Journal.open(at: temp.database, clock: clock, migrator: next)
         try await migrated.close()
 
-        let backup = temp.root.appendingPathComponent("history.pre-v2.sqlite")
+        let backup = temp.root.appendingPathComponent("history.pre-test-next.sqlite")
         let queue = try DatabaseQueue(path: backup.path, configuration: { var c = Configuration(); c.readonly = true; return c }())
         let (applied, folders) = try await queue.read { db in
             (try HistorySchema.migrator.appliedIdentifiers(db), try Int.fetchOne(db, sql: "SELECT count(*) FROM folders"))
         }
         try queue.close()
-        #expect(applied == ["v1"])
+        #expect(applied == ["v1", "v2"])
         #expect(folders == 1)
         // A new database has nothing to lose: no backup.
         let fresh = try TemporaryLocations()

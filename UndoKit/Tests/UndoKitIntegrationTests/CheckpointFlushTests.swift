@@ -1,0 +1,216 @@
+import Darwin
+import Foundation
+import Testing
+@testable import UndoKit
+import UndoIPC
+import UndoTestSupport
+
+/// Engine configuration whose watcher never records on its own during a test: a checkpoint can only
+/// include a change made just before it through its flush marker.
+private func markerConfiguration(_ locations: EngineLocations, source: any FileEventSource = FSEventsSource(),
+                                 flushWait: Duration = .seconds(2)) -> AgentEngine.Configuration {
+    var configuration = engineConfiguration(locations)
+    configuration.eventSource = source
+    configuration.watchTiming.quiet = .seconds(60)
+    configuration.watchTiming.maximumDelay = .seconds(120)
+    configuration.watchTiming.flushWait = flushWait
+    return configuration
+}
+
+private func writeFile(_ path: String, _ text: String) throws {
+    let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+    guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    defer { close(fd) }
+    let bytes = Array(text.utf8)
+    guard Darwin.write(fd, bytes, bytes.count) == bytes.count else { throw POSIXError(.EIO) }
+}
+
+private func markerFiles(_ locations: EngineLocations, _ folder: Folder) throws -> [String] {
+    try FileManager.default.contentsOfDirectory(atPath: locations.markersDirectory.appendingPathComponent(folder.uuid).path)
+}
+
+private func milliseconds(_ duration: Duration) -> Double {
+    Double(duration.components.seconds) * 1_000 + Double(duration.components.attoseconds) / 1e15
+}
+
+@Suite("Checkpoint flush markers", .temporaryAPFSVolume(sizeMegabytes: 300), .timeLimit(.minutes(5)))
+struct CheckpointFlushTests {
+    @Test("write, then checkpoint at once with no sleep, 50 rounds: every checkpoint includes the write")
+    func writeThenCheckpoint() async throws {
+        let volume = try TemporaryAPFSVolume.requireCurrent()
+        let locations = try volume.makeEngineLocations()
+        let watched = try volume.makeScratchDirectory(named: "project").path
+        let engine = AgentEngine(configuration: markerConfiguration(locations))
+        await engine.start()
+        _ = try await engine.expect(.watch(path: watched, requestID: nil))
+        let journal = try #require(await engine.currentJournal)
+        for round in 0..<50 {
+            try writeFile(watched + "/f\(round).txt", "round \(round)")
+            guard case .checkpoint(let checkpoint) = try await engine.expect(
+                .checkpoint(path: watched, label: "round \(round)", sessionID: nil, agent: "cli"))
+            else { Issue.record("no checkpoint"); break }
+            let history = try await journal.history(of: "f\(round).txt")
+            #expect(!checkpoint.approximate, "round \(round)")
+            #expect(history.count == 1 && history[0].snapshotID <= checkpoint.id, "round \(round): \(history)")
+        }
+        await engine.stop()
+    }
+
+    @Test("100 checkpoints: marker events never cause a rescan, and the marker directory is left empty")
+    func markersNeverRescan() async throws {
+        try await StoreFixture.with(files: ["a.txt": "a"]) { fixture in
+            let watcher = Watcher(store: fixture.store, timing: fastTiming)
+            let (folder, _) = try await watcher.watch(fixture.watched)
+            try await watcher.flush(folder: folder.id)  // whatever watching started with is recorded now
+            let rescans = try #require(await watcher.statuses()[folder.id]).fullRescans
+            let snapshots = try await fixture.journal.allSnapshots().count
+            for round in 0..<100 {
+                #expect(try await watcher.flush(folder: folder.id), "round \(round)")
+                _ = try await fixture.store.checkpoint(folder: folder.id, label: nil, sessionID: nil, agent: "test")
+            }
+            // Late marker events (their removal) arrive too: give them time to be seen, then check again.
+            try await Task.sleep(for: .milliseconds(300))
+            try await watcher.flush(folder: folder.id)
+            #expect(await watcher.statuses()[folder.id]?.fullRescans == rescans)
+            let added = try await fixture.journal.allSnapshots().dropFirst(snapshots)
+            #expect(added.count == 100 && added.allSatisfy { $0.trigger == .checkpoint })
+            try await waitUntil("markers removed") { try markerFiles(fixture.locations, folder).isEmpty }
+            await watcher.stop()
+        }
+    }
+
+    @Test("concurrent checkpoints on one folder each wait for their own marker")
+    func concurrentFlushes() async throws {
+        try await StoreFixture.with(files: ["a.txt": "a"]) { fixture in
+            let watcher = Watcher(store: fixture.store, timing: WatchTiming(quiet: .seconds(60), maximumDelay: .seconds(120)))
+            let (folder, _) = try await watcher.watch(fixture.watched)
+            try await watcher.flush(folder: folder.id)
+            for round in 0..<5 {
+                try fixture.write("c\(round).txt", "\(round)")
+                let results = try await withThrowingTaskGroup(of: Bool.self) { group in
+                    for _ in 0..<10 { group.addTask { try await watcher.flush(folder: folder.id) } }
+                    return try await group.reduce(into: [Bool]()) { $0.append($1) }
+                }
+                #expect(results == Array(repeating: true, count: 10), "round \(round)")
+                #expect(try await fixture.journal.history(of: "c\(round).txt").count == 1)
+            }
+            try await waitUntil("markers removed") { try markerFiles(fixture.locations, folder).isEmpty }
+            await watcher.stop()
+        }
+    }
+
+    @Test("a marker that never arrives: the hook's checkpoint gives up after 100 ms and is approximate; others wait flushWait")
+    func boundedWait() async throws {
+        let volume = try TemporaryAPFSVolume.requireCurrent()
+        let locations = try volume.makeEngineLocations()
+        let watched = try volume.makeScratchDirectory(named: "project").path
+        let source = ScriptedEventSource()
+        let engine = AgentEngine(configuration: markerConfiguration(locations, source: source, flushWait: .milliseconds(400)))
+        await engine.start()
+        _ = try await engine.expect(.watch(path: watched, requestID: nil))
+        _ = try await engine.expect(.checkpoint(path: watched, label: "settle", sessionID: nil, agent: "cli"))
+        source.withholdFlushes = true
+
+        var start = ContinuousClock.now
+        guard case .checkpoint(let hook) = try await engine.expect(
+            .checkpoint(path: watched, label: "before: rm -rf dist", sessionID: "s1", agent: "claude-code"))
+        else { Issue.record("no checkpoint"); return }
+        let hookTime = ContinuousClock.now - start
+        #expect(hook.approximate)
+        #expect(hookTime >= .milliseconds(100))  // the 150 ms budget is checked on the startup volume below
+
+        start = ContinuousClock.now
+        guard case .checkpoint(let cli) = try await engine.expect(.checkpoint(path: watched, label: nil, sessionID: nil, agent: "cli"))
+        else { Issue.record("no checkpoint"); return }
+        #expect(cli.approximate)
+        #expect(ContinuousClock.now - start >= .milliseconds(400))
+
+        guard case .timeline(let timeline) = try await engine.expect(.timeline(path: watched, since: nil, until: nil, limit: 10))
+        else { Issue.record("no timeline"); return }
+        #expect(timeline.snapshots.first { $0.id == hook.id }?.approximate == true)
+        #expect(timeline.snapshots.filter { $0.label == "settle" }.allSatisfy { !$0.approximate })
+        await engine.stop()
+    }
+}
+
+/// Timings where recording costs what it costs for real: a disk image's barriers take about 10 ms
+/// each (several per checkpoint), the internal SSD's well under 1 ms. Throwaway temporary folders.
+@Suite("Checkpoint timing on the startup volume", .exclusiveTestWork, .timeLimit(.minutes(5)))
+struct CheckpointTimingTests {
+    @Test("200 rounds of write then hook-path checkpoint: marker wait with the capture, recording, total")
+    func measurement() async throws {
+        let fixture = try StartupVolumeFixture()
+        defer { fixture.remove() }
+        let journal = try await HistoryStartup.open(locations: fixture.locations, clock: SystemWallClock()).journal
+        let store = try await SnapshotStore.open(journal: journal, locations: fixture.locations)
+        let watcher = Watcher(store: store, timing: WatchTiming(quiet: .seconds(60), maximumDelay: .seconds(120)))
+        let (folder, _) = try await watcher.watch(fixture.watched)
+        try await watcher.flush(folder: folder.id)
+        var flushes: [Double] = [], records: [Double] = [], totals: [Double] = [], quiet: [Double] = []
+        var approximate = 0
+        for round in 0..<200 {
+            var start = ContinuousClock.now
+            try await watcher.flush(folder: folder.id, wait: .milliseconds(100))
+            quiet.append(milliseconds(ContinuousClock.now - start))
+
+            try fixture.write("f\(round).txt", "round \(round)")
+            start = ContinuousClock.now
+            let complete = try await watcher.flush(folder: folder.id, wait: .milliseconds(100))
+            let flushed = ContinuousClock.now
+            let checkpoint = try await store.checkpoint(folder: folder.id, label: "round \(round)", sessionID: "measure",
+                                                        agent: "claude-code", approximate: !complete)
+            let end = ContinuousClock.now
+            flushes.append(milliseconds(flushed - start))
+            records.append(milliseconds(end - flushed))
+            totals.append(milliseconds(end - start))
+            if complete {
+                let history = try await journal.history(of: "f\(round).txt")
+                #expect(history.count == 1 && history[0].snapshotID <= checkpoint.id, "round \(round)")
+            } else {
+                approximate += 1
+            }
+        }
+        await watcher.stop()
+        try await journal.close()
+        func summary(_ values: [Double]) -> String {
+            let sorted = values.sorted()
+            func at(_ fraction: Double) -> String { String(format: "%.1f", sorted[min(sorted.count - 1, Int(Double(sorted.count) * fraction))]) }
+            return "p50 \(at(0.5)) p95 \(at(0.95)) max \(at(1)) ms"
+        }
+        print("""
+            checkpoint timing, 200 rounds, latency 0.02 s, startup volume: \(approximate) approximate
+              marker only (nothing changed): \(summary(quiet))
+              marker + capture of the write: \(summary(flushes))
+              recording the checkpoint:      \(summary(records))
+              total after the write:         \(summary(totals))
+            """)
+        // The guarantee is the bound and the marking, not the count: with every core busy (measured)
+        // 4 of 200 waited past 100 ms. More than 5% would mean the marker itself got slow.
+        #expect(approximate <= 10, "\(approximate) of 200 approximate")
+    }
+
+    @Test("a marker that never arrives: the hook's checkpoint returns within 150 ms, marked approximate")
+    func budget() async throws {
+        let fixture = try StartupVolumeFixture()
+        defer { fixture.remove() }
+        let source = ScriptedEventSource()
+        let engine = AgentEngine(configuration: markerConfiguration(fixture.locations, source: source))
+        await engine.start()
+        _ = try await engine.expect(.watch(path: fixture.watched, requestID: nil))
+        _ = try await engine.expect(.checkpoint(path: fixture.watched, label: "settle", sessionID: nil, agent: "cli"))
+        source.withholdFlushes = true
+        var times: [Duration] = []
+        for round in 0..<10 {
+            try fixture.write("f\(round).txt", "\(round)")
+            let start = ContinuousClock.now
+            guard case .checkpoint(let checkpoint) = try await engine.expect(
+                .checkpoint(path: fixture.watched, label: "round \(round)", sessionID: "s1", agent: "claude-code"))
+            else { Issue.record("no checkpoint"); break }
+            times.append(ContinuousClock.now - start)
+            #expect(checkpoint.approximate)
+        }
+        await engine.stop()
+        print("withheld marker, hook checkpoints: \(times.map { String(format: "%.1f", milliseconds($0)) }.joined(separator: " ")) ms")
+        #expect(times.allSatisfy { $0 >= .milliseconds(100) && $0 < .milliseconds(150) * timingSlack }, "\(times)")
+    }
+}

@@ -18,6 +18,9 @@ public struct EngineLocations: Sendable, Equatable {
     public let foldersListURL: URL
     /// Directory holding the missed-checkpoint spool.
     public let spoolDirectory: URL
+    /// Flush markers: `<root>/markers/<folder uuid>/`, one directory per watched folder, watched by
+    /// that folder's event stream (see `FSEventsSource`).
+    public let markersDirectory: URL
 
     /// All locations under one directory, laid out as in production.
     public init(root: URL) {
@@ -27,6 +30,7 @@ public struct EngineLocations: Sendable, Equatable {
         backupsDirectory = root.appendingPathComponent("backups", isDirectory: true)
         foldersListURL = root.appendingPathComponent("folders.plist", isDirectory: false)
         spoolDirectory = root
+        markersDirectory = root.appendingPathComponent("markers", isDirectory: true)
     }
 
     /// Production locations under `~/Library/Application Support/AgentUndo`. Only the agent uses this.

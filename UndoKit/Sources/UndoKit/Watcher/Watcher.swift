@@ -18,7 +18,8 @@ package struct WatcherTestHooks: Sendable {
 ///
 /// - Events are collected per folder (`WatchBatch`) and recorded once they settle: after
 ///   `quiet` without events, at most `maximumDelay` after the first one, and with both halves of a
-///   rename in the same capture. `flush(folder:)` records at once (checkpoints use it).
+///   rename in the same capture. `flush(folder:)` records at once (checkpoints use it), after
+///   waiting, for at most `WatchTiming.flushWait`, for every change made before it to arrive.
 /// - The last event ID whose changes are recorded is saved with each snapshot. After a restart,
 ///   watching resumes from it when the volume's FSEvents UUID is unchanged and the ID is not newer
 ///   than the current one; FSEvents then replays what changed meanwhile (recorded with trigger
@@ -65,7 +66,13 @@ public actor Watcher {
     private var watches: [FolderID: FolderWatch] = [:]
     private var failureHandler: (@Sendable (any Error) async -> Void)?
     private var nextFlushToken: UInt64 = 0
-    private var flushWaiters: [UInt64: (folder: FolderID, continuation: CheckedContinuation<Void, Never>)] = [:]
+    private var flushWaiters: [UInt64: FlushWaiter] = [:]
+
+    private struct FlushWaiter {
+        var folder: FolderID
+        var continuation: CheckedContinuation<Bool, Never>
+        var timer: Task<Void, Never>?
+    }
 
     private struct FolderWatch {
         var folder: Folder
@@ -203,11 +210,16 @@ public actor Watcher {
     /// Records every folder's pending changes, giving up after `deadline` (before sleep and stop).
     public func flushAll(deadline: Duration? = nil) async {
         let ids = watches.keys.sorted()
+        // All markers at once: their waits overlap, and the store records one folder at a time anyway.
         let work = Task {
-            for id in ids {
-                do { try await self.flush(folder: id) } catch {
-                    // Not recorded now: found later by replay or rescan.
-                    watcherLog.error("pending changes not recorded: \(String(describing: error), privacy: .public)")
+            await withTaskGroup(of: Void.self) { group in
+                for id in ids {
+                    group.addTask {
+                        do { try await self.flush(folder: id) } catch {
+                            // Not recorded now: found later by replay or rescan.
+                            watcherLog.error("pending changes not recorded: \(String(describing: error), privacy: .public)")
+                        }
+                    }
                 }
             }
         }
@@ -231,31 +243,50 @@ public actor Watcher {
                 watcherLog.error("pending changes not recorded at unwatch: \(String(describing: error), privacy: .public)")
             }
             stopWatching(id)
+            if let folder = watches[id]?.folder { await removeMarkers(of: folder) }
             watches[id] = nil
         }
         return try await store.unwatch(folder: id)
     }
 
-    /// Records the folder's changes now: every event that already happened is collected first
-    /// (checkpoints call this before recording, so they include the changes just made).
-    public func flush(folder id: FolderID) async throws {
+    /// Records the folder's changes now. First every event of a change made before the call is
+    /// collected (checkpoints call this before recording, so they include the changes just made):
+    /// a marker goes through the folder's event stream and the flush waits for it, for at most
+    /// `wait` (`WatchTiming.flushWait` if nil). Returns whether the marker arrived; if not (timed
+    /// out, the folder not streaming, the marker not made), what has arrived is recorded anyway and
+    /// the last changes may come in a later snapshot.
+    @discardableResult
+    public func flush(folder id: FolderID, wait: Duration? = nil) async throws -> Bool {
         guard let watch = watches[id] else { throw SnapshotStore.Problem.unknownFolder(id) }
+        var complete = false
         if let subscription = watch.subscription {
             nextFlushToken += 1
             let token = nextFlushToken
-            await withCheckedContinuation { continuation in
-                flushWaiters[token] = (id, continuation)
+            let limit = wait ?? timing.flushWait
+            complete = await withCheckedContinuation { continuation in
+                let timer = Task { [weak self] in
+                    do { try await Task.sleep(for: limit) } catch { return }  // cancelled: the marker came
+                    await self?.flushTimedOut(token)
+                }
+                flushWaiters[token] = FlushWaiter(folder: id, continuation: continuation, timer: timer)
                 eventFlushQueue.async {
                     if !subscription.flushBlocking(token: token) {
-                        Task { await self.flushMarkerLost(token) }
+                        Task { await self.finishFlush(token, complete: false) }
                     }
                 }
             }
         }
         await watches[id]?.capture?.value
-        guard watches[id] != nil else { return }
+        guard watches[id] != nil else { return complete }
         if watches[id]?.batch.isEmpty == false { await startCapture(id)?.value }
         if case .failing(let reason) = watches[id]?.status.state { throw WatchFailure(reason: reason) }
+        return complete
+    }
+
+    private func flushTimedOut(_ token: UInt64) {
+        guard flushWaiters[token] != nil else { return }
+        watcherLog.notice("a flush marker did not arrive in time; recording what has arrived")
+        finishFlush(token, complete: false)
     }
 
     /// Plans a restore (see `SnapshotStore.planRestore`), after recording the changes already made:
@@ -284,9 +315,12 @@ public actor Watcher {
         }
     }
 
-    /// The subscription ended before its flush marker could be delivered: stop waiting for it.
-    private func flushMarkerLost(_ token: UInt64) {
-        flushWaiters.removeValue(forKey: token)?.continuation.resume()
+    /// Ends a flush's wait: its marker arrived (`complete`), or it timed out, could not be made, or
+    /// the stream stopped.
+    private func finishFlush(_ token: UInt64, complete: Bool) {
+        guard let waiter = flushWaiters.removeValue(forKey: token) else { return }
+        waiter.timer?.cancel()
+        waiter.continuation.resume(returning: complete)
     }
 
     public func status(of folder: FolderID) -> Status? {
@@ -369,8 +403,10 @@ public actor Watcher {
     }
 
     private func subscribeStream(_ id: FolderID, since: UInt64, replaying: Bool) async throws {
+        guard let uuid = watches[id]?.folder.uuid else { return }
+        let markers = try await prepareMarkers(uuid)
         guard var watch = watches[id] else { return }
-        let subscription = try source.subscribe(to: watch.folder.path, since: since)
+        let subscription = try source.subscribe(to: watch.folder.path, since: since, markers: markers)
         watch.batch = WatchBatch(folderPath: watch.folder.path, rules: watch.batch.rules, timing: timing,
                                  replaying: replaying)
         watch.subscription = subscription
@@ -386,9 +422,7 @@ public actor Watcher {
 
     private func stopWatching(_ id: FolderID) {
         guard let watch = watches[id] else { return }
-        for (token, waiter) in flushWaiters where waiter.folder == id {
-            flushWaiters.removeValue(forKey: token)?.continuation.resume()
-        }
+        for (token, waiter) in flushWaiters where waiter.folder == id { finishFlush(token, complete: false) }
         watch.subscription?.cancel()
         watch.pump?.cancel()
         watch.timer?.cancel()
@@ -403,7 +437,7 @@ public actor Watcher {
             watches[id]?.batch.add(events, at: .now)
             scheduleFlush(id)
         case .flushed(let token):
-            flushWaiters.removeValue(forKey: token)?.continuation.resume()
+            finishFlush(token, complete: true)
         }
     }
 
@@ -615,9 +649,7 @@ public actor Watcher {
     }
 
     private func stopStream(_ id: FolderID) {
-        for (token, waiter) in flushWaiters where waiter.folder == id {
-            flushWaiters.removeValue(forKey: token)?.continuation.resume()
-        }
+        for (token, waiter) in flushWaiters where waiter.folder == id { finishFlush(token, complete: false) }
         watches[id]?.subscription?.cancel()
         watches[id]?.subscription = nil
         watches[id]?.pump?.cancel()
@@ -664,7 +696,76 @@ public actor Watcher {
     }
 }
 
-/// Where subscriptions are flushed: `FSEventStreamFlushSync` blocks until FSEvents has delivered.
+extension Watcher {
+    /// Makes the folder's marker directory (`EngineLocations.markersDirectory`), empties it of
+    /// markers left by an earlier run, and returns its path as FSEvents reports it.
+    fileprivate func prepareMarkers(_ folderUUID: String) async throws -> String {
+        let parent = store.locations.markersDirectory.path
+        return try await onFlushQueue { try MarkerDirectory.prepareBlocking(parent: parent, name: folderUUID) }
+    }
+
+    fileprivate func removeMarkers(of folder: Folder) async {
+        let directory = store.locations.markersDirectory.appendingPathComponent(folder.uuid).path
+        do { try await onFlushQueue { try MarkerDirectory.removeBlocking(directory) } } catch {
+            watcherLog.error("a marker directory could not be removed: \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    private func onFlushQueue<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            eventFlushQueue.async { continuation.resume(with: Result { try work() }) }
+        }
+    }
+}
+
+/// Marker directories: one per folder, holding only `flush-<uuid>` files while flushes wait.
+enum MarkerDirectory {
+    static let prefix = "flush-"
+
+    static func prepareBlocking(parent: String, name: String) throws -> String {
+        let directory = parent + "/" + name
+        for path in [parent, directory] {
+            if mkdir(path, 0o700) != 0 && errno != EEXIST { throw StoreFiles.Problem.system("mkdir", path: path, errno: errno) }
+            var info = stat()
+            guard lstat(path, &info) == 0 else { throw StoreFiles.Problem.system("lstat", path: path, errno: errno) }
+            guard info.st_mode & S_IFMT == S_IFDIR else { throw StoreFiles.Problem.notADirectory(path) }
+        }
+        try removeMarkersBlocking(in: directory)
+        guard let resolved = realpath(directory, nil) else { throw StoreFiles.Problem.system("realpath", path: directory, errno: errno) }
+        defer { free(resolved) }
+        return String(validatingCString: resolved) ?? directory
+    }
+
+    static func removeBlocking(_ directory: String) throws {
+        do { try removeMarkersBlocking(in: directory) } catch StoreFiles.Problem.system(_, _, ENOENT) { return }
+        if rmdir(directory) != 0 && errno != ENOENT { throw StoreFiles.Problem.system("rmdir", path: directory, errno: errno) }
+    }
+
+    /// Removes the markers in `directory`; anything else there is left alone.
+    private static func removeMarkersBlocking(in directory: String) throws {
+        let descriptor = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else { throw StoreFiles.Problem.system("open", path: directory, errno: errno) }
+        guard let stream = fdopendir(descriptor) else {
+            let code = errno
+            close(descriptor)
+            throw StoreFiles.Problem.system("fdopendir", path: directory, errno: code)
+        }
+        defer { closedir(stream) }
+        var names: [String] = []
+        while let entry = readdir(stream) {
+            let name = withUnsafeBytes(of: entry.pointee.d_name) { raw in
+                String(decoding: raw.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self)
+            }
+            if name.hasPrefix(prefix) { names.append(name) }
+        }
+        for name in names where unlinkat(dirfd(stream), name, 0) != 0 && errno != ENOENT {
+            throw StoreFiles.Problem.system("unlink", path: directory + "/" + name, errno: errno)
+        }
+    }
+}
+
+/// Where flushes make their markers and marker directories are prepared: file system calls, kept
+/// off the concurrency pool and off the store's queue (a long baseline must not hold a checkpoint).
 private let eventFlushQueue = DispatchQueue(label: "io.github.decodingafterlife.undokit.fsevents-flush")
 
 public struct WatchFailure: Error, CustomStringConvertible {

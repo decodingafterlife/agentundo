@@ -288,7 +288,8 @@ struct CLIFormatTests {
     func timelineGaps() {
         let now = CLITestTimes.now
         let timeline = TimelineInfo(folderPath: "/w", snapshots: [
-            SnapshotInfo(id: 2, folderID: 1, createdAt: now.addingTimeInterval(-60), trigger: "change", label: nil, sessionID: nil),
+            SnapshotInfo(id: 2, folderID: 1, createdAt: now.addingTimeInterval(-60), trigger: "checkpoint", label: "before: rm -rf dist",
+                         sessionID: "s1", approximate: true),
             SnapshotInfo(id: 1, folderID: 1, createdAt: now.addingTimeInterval(-7_200), trigger: "baseline", label: nil, sessionID: nil),
         ], gaps: [
             GapInfo(kind: "stopped", startedAt: now.addingTimeInterval(-600), endedAt: now.addingTimeInterval(-599.5)),
@@ -298,7 +299,8 @@ struct CLIFormatTests {
             .text.split(separator: "\n").map(String.init)
         #expect(lines[2] == "    ----  Fri 11 Dec 14:50:00  AgentUndo restarted: changes made meanwhile were found afterwards")
         #expect(lines[3] == "    ----  Fri 11 Dec 14:00:00 to Fri 11 Dec 14:10:00  not recorded (AgentUndo stopped unexpectedly): changes in this time were found only afterwards")
-        #expect(lines[1].contains("changes") && lines[4].contains("first copy"))
+        #expect(lines[1].hasSuffix("checkpoint  \"before: rm -rf dist\"  (approximate: changes from its last moments may be in the next snapshot)"))
+        #expect(lines[4].contains("first copy"))
     }
 }
 
