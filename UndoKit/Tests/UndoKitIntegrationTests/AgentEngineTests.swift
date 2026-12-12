@@ -54,6 +54,37 @@ final class EngineListener: NSObject, NSXPCListenerDelegate, @unchecked Sendable
 
 @Suite("Agent engine", .temporaryAPFSVolume(sizeMegabytes: 300), .timeLimit(.minutes(5)))
 struct AgentEngineTests {
+    @Test("the clone events of a 10,000-file baseline, arriving in batches below the collapse threshold, are recorded in seconds")
+    func cloneEventsInBatches() async throws {
+        // As on a slow CI runner: our own clones produce an event per watched file, delivered in
+        // several batches of 2,500. Checking for deletions once sorted the history per path: about
+        // 60 s here with every core busy, over 300 s on CI, and stop waited for it.
+        let volume = try TemporaryAPFSVolume.requireCurrent()
+        let locations = try volume.makeEngineLocations()
+        let big = try #require(resolvedPath(try volume.makeScratchDirectory(named: "big").path))
+        try await offPool {
+            for directory in 0..<20 {
+                guard mkdir(big + "/d\(directory)", 0o755) == 0 else { throw POSIXError(.EIO) }
+                for file in 0..<500 { try Data("file \(file)".utf8).write(to: URL(fileURLWithPath: big + "/d\(directory)/f\(file).txt")) }
+            }
+        }
+        let source = ScriptedEventSource()
+        var configuration = engineConfiguration(locations)
+        configuration.eventSource = source
+        let engine = AgentEngine(configuration: configuration)
+        await engine.start()
+        _ = try await engine.expect(.watch(path: big, requestID: nil))
+        let start = ContinuousClock.now
+        let paths = (0..<20).flatMap { directory in (0..<500).map { "d\(directory)/f\($0).txt" } }
+        for batch in 0..<4 {
+            source.send([.itemInodeMetaMod, .itemIsFile], folder: big, Array(paths[(batch * 2_500)..<((batch + 1) * 2_500)]))
+            try await Task.sleep(for: .milliseconds(400))  // past the 200 ms quiet: each is a batch of its own
+        }
+        await engine.stop()
+        let elapsed = ContinuousClock.now - start
+        #expect(elapsed < .seconds(15) * timingSlack, "\(elapsed)")
+    }
+
     @Test("startup ingests the spool and records the gap; watch, checkpoint and restore go through XPC; a clean stop leaves a 'stopped' gap")
     func lifecycleOverXPC() async throws {
         let volume = try TemporaryAPFSVolume.requireCurrent()
