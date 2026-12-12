@@ -177,9 +177,11 @@ enum Hdiutil {
         }
     }
 
-    /// Detaches the image at `imagePath` by its disk device: three plain detaches half a second apart,
-    /// then `hdiutil detach -force`, then `diskutil unmountDisk force` followed by `hdiutil detach
-    /// -force`, then up to `releaseAttempts` more forced detaches `releasePause` seconds apart.
+    /// Detaches the image at `imagePath` by its disk device with `diskutil eject` (which ejects a disk
+    /// image's whole disk and detaches the image; `hdiutil detach` is deprecated): three plain ejects
+    /// half a second apart, then `diskutil eject force`, then `diskutil unmountDisk force` followed by
+    /// `diskutil eject force`, then up to `releaseAttempts` more forced ejects `releasePause` seconds
+    /// apart.
     /// Returns once the image is no longer attached; throws `DetachFailure` if it still is.
     ///
     /// The last phase is for a disk whose volume is unmounted but whose eject stays busy: on loaded
@@ -254,15 +256,15 @@ enum Hdiutil {
         }
 
         for round in 0..<3 {
-            if try attempt(hdiutilPath, ["detach", device]) { return detached() }
+            if try attempt(diskutilPath, ["eject", device]) { return detached() }
             if round < 2 { tools.pause(0.5) }
         }
-        if try attempt(hdiutilPath, ["detach", device, "-force"]) { return detached() }
+        if try attempt(diskutilPath, ["eject", "force", device]) { return detached() }
         if try attempt(diskutilPath, ["unmountDisk", "force", device]) { return detached() }
-        if try attempt(hdiutilPath, ["detach", device, "-force"]) { return detached() }
+        if try attempt(diskutilPath, ["eject", "force", device]) { return detached() }
         for _ in 0..<releaseAttempts {
             tools.pause(releasePause)
-            if try attempt(hdiutilPath, ["detach", device, "-force"]) { return detached() }
+            if try attempt(diskutilPath, ["eject", "force", device]) { return detached() }
         }
         throw failure("still attached after every attempt", image: image)
     }
