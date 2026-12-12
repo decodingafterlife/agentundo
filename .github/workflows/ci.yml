@@ -73,8 +73,14 @@ jobs:
           restore-keys: |
             spm-${{ matrix.runner }}-xcode${{ matrix.xcode }}-
 
-      - name: Engine tests (UndoKit)
-        run: swift test --package-path UndoKit
+      # The integration tests run one at a time. Swift Testing starts every test at once and a
+      # test's time limit runs while it waits for the test gate, so with them all in parallel the
+      # last ones in the gate's queue reached the 5-minute limit without having started.
+      - name: Engine unit tests (UndoKit)
+        run: swift test --package-path UndoKit --skip UndoKitIntegrationTests
+
+      - name: Engine integration tests (UndoKit)
+        run: swift test --package-path UndoKit --filter UndoKitIntegrationTests --no-parallel
 
   app-build:
     name: Build app, agent and CLI (xcode-27, Xcode 27.2)
