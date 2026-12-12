@@ -112,7 +112,7 @@ private func expectConsistent(_ journal: Journal, _ fixture: CrashFixture,
 
 @Suite("History and store after a crash", .temporaryAPFSVolume, .timeLimit(.minutes(5)))
 struct HistoryCrashTests {
-    @Test("a snapshot interrupted at any step leaves no trace; a recorded one is complete", arguments: CrashFixture.Step.allCases)
+    @Test("a snapshot interrupted at any step leaves no trace; a recorded one is complete", .safety("M73", "M75"), arguments: CrashFixture.Step.allCases)
     func crashWhileWritingSnapshot(step: CrashFixture.Step) async throws {
         let fixture = try CrashFixture()
         var journal = try await fixture.start().journal
@@ -170,7 +170,7 @@ struct HistoryCrashTests {
         var testDescription: String { "crash after \(self)" }
     }
 
-    @Test("cleanup interrupted at any step finishes at startup, and keeps copies a renamed path still uses",
+    @Test("cleanup interrupted at any step finishes at startup, and keeps copies a renamed path still uses", .safety("M74", "R2"),
           arguments: DeletionStep.allCases)
     func crashWhileDeleting(step: DeletionStep) async throws {
         let fixture = try CrashFixture()
@@ -225,7 +225,7 @@ struct HistoryCrashTests {
         try await journal.close()
     }
 
-    @Test("a pending row naming a recorded snapshot never removes that snapshot's directory")
+    @Test("a pending row naming a recorded snapshot never removes that snapshot's directory", .safety("M73"))
     func pendingRowForRecordedSnapshot() async throws {
         let fixture = try CrashFixture()
         var journal = try await fixture.start().journal
@@ -247,7 +247,7 @@ struct HistoryCrashTests {
         try await journal.close()
     }
 
-    @Test("a recorded snapshot whose directory is gone is flagged, not dropped, and raises an alert")
+    @Test("a recorded snapshot whose directory is gone is flagged, not dropped, and raises an alert", .safety("M76"))
     func missingSnapshotDirectory() async throws {
         let fixture = try CrashFixture()
         var journal = try await fixture.start().journal

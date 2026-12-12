@@ -96,7 +96,7 @@ struct ScriptedWatcherTests {
         }
     }
 
-    @Test("dropped events or wrapped IDs: the whole folder is rescanned and every unreported change is found",
+    @Test("dropped events or wrapped IDs: the whole folder is rescanned and every unreported change is found", .safety("M08"),
           arguments: [FileEventFlags.userDropped, .kernelDropped, .eventIDsWrapped])
     func droppedEvents(_ flag: FileEventFlags) async throws {
         try await run(files: ["edit.txt": "v1", "gone.txt": "x", "old.txt": "y", "src/deep/a.c": "a"]) { fixture, source, watcher, folder in
@@ -116,7 +116,7 @@ struct ScriptedWatcherTests {
         }
     }
 
-    @Test("MustScanSubDirs on a subfolder rescans that subfolder only")
+    @Test("MustScanSubDirs on a subfolder rescans that subfolder only", .safety("M09"))
     func mustScanSubfolder() async throws {
         try await run(files: ["src/a.c": "a", "docs/a.md": "a"]) { fixture, source, watcher, folder in
             try fixture.write("src/b.c", "b")
@@ -129,7 +129,7 @@ struct ScriptedWatcherTests {
         }
     }
 
-    @Test("coalesced events (one per path, every flag set, in any order) record exactly the final state")
+    @Test("coalesced events (one per path, every flag set, in any order) record exactly the final state", .safety("M11"))
     func coalescedEvents() async throws {
         try await run(files: ["c.txt": "c", "keep.txt": "k"], prepare: { fixture in
             for index in 0..<200 { try fixture.write("lib/f\(index).txt", "\(index)") }
@@ -165,7 +165,7 @@ struct ScriptedWatcherTests {
         }
     }
 
-    @Test("after a clean stop, watching resumes from the saved event ID and the replay is recorded as found after restart")
+    @Test("after a clean stop, watching resumes from the saved event ID and the replay is recorded as found after restart", .safety("M15"))
     func resume() async throws {
         try await StoreFixture.with(files: ["a.txt": "a"]) { fixture in
             let source = ScriptedEventSource()
@@ -211,7 +211,7 @@ struct ScriptedWatcherTests {
         case savedIDNewerThanCurrent, volumeUUIDChanged, noVolumeUUID
     }
 
-    @Test("when the saved event history cannot be trusted, the folder is rescanned at start and nothing is missed",
+    @Test("when the saved event history cannot be trusted, the folder is rescanned at start and nothing is missed", .safety("M16"),
           arguments: Untrusted.allCases)
     func untrustedHistory(_ reason: Untrusted) async throws {
         try await StoreFixture.with(files: ["a.txt": "a", "b.txt": "b"]) { fixture in
@@ -241,7 +241,7 @@ struct ScriptedWatcherTests {
         }
     }
 
-    @Test("a folder moved away is marked missing, keeps its history, records no deletions, and is watched again when back")
+    @Test("a folder moved away is marked missing, keeps its history, records no deletions, and is watched again when back", .safety("M19", "R6"))
     func missingFolder() async throws {
         try await run(files: ["a.txt": "a"]) { fixture, source, watcher, folder in
             let snapshots = try await fixture.journal.allSnapshots().count
@@ -260,7 +260,7 @@ struct ScriptedWatcherTests {
         }
     }
 
-    @Test("a different folder at the watched path is not taken for it")
+    @Test("a different folder at the watched path is not taken for it", .safety("M20"))
     func replacedFolder() async throws {
         try await run(files: ["a.txt": "a"]) { fixture, source, watcher, folder in
             try move(fixture.watched, fixture.watched + "-away")
@@ -274,7 +274,7 @@ struct ScriptedWatcherTests {
         }
     }
 
-    @Test("a capture that fails keeps its changes and is retried until it succeeds")
+    @Test("a capture that fails keeps its changes and is retried until it succeeds", .safety("M18"))
     func retry() async throws {
         let failing = Switch()
         // EXDEV from cloning fails the capture (a copy is a clone or nothing).
@@ -352,7 +352,7 @@ struct FSEventsWatcherTests {
         }
     }
 
-    @Test("no feedback loop: one edit makes exactly one snapshot, and the events of our own clones record nothing more")
+    @Test("no feedback loop: one edit makes exactly one snapshot, and the events of our own clones record nothing more", .safety("R9", "M10"))
     func noFeedbackLoop() async throws {
         try await StoreFixture.with(files: ["a.txt": "v1", "b.txt": "b"]) { fixture in
             let watcher = Watcher(store: fixture.store, timing: fastTiming)
@@ -404,7 +404,7 @@ struct FSEventsWatcherTests {
         }
     }
 
-    @Test("on a volume without FSEvents history (a disk image), a restart rescans and finds changes made while stopped")
+    @Test("on a volume without FSEvents history (a disk image), a restart rescans and finds changes made while stopped", .safety("M16"))
     func noHistoryVolume() async throws {
         try await StoreFixture.with(files: ["a.txt": "a"]) { fixture in
             let first = Watcher(store: fixture.store, timing: fastTiming)
@@ -464,7 +464,7 @@ func canonicalTemporaryDirectory() -> String {
 
 @Suite("Watcher resuming from FSEvents history", .exclusiveTestWork, .timeLimit(.minutes(5)))
 struct FSEventsResumeTests {
-    @Test("after a clean stop, changes made while stopped are replayed by FSEvents, not found by a rescan")
+    @Test("after a clean stop, changes made while stopped are replayed by FSEvents, not found by a rescan", .safety("M15"))
     func replayAfterCleanStop() async throws {
         let fixture = try StartupVolumeFixture()
         defer { fixture.remove() }

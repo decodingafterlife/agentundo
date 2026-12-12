@@ -6,7 +6,7 @@ import UndoTestSupport
 
 @Suite("History database corruption", .temporaryAPFSVolume, .timeLimit(.minutes(5)))
 struct HistoryCorruptionTests {
-    @Test("garbage in the middle of the database: damage reported, backup restored, store untouched, damaged file kept")
+    @Test("garbage in the middle of the database: damage reported, backup restored, store untouched, damaged file kept", .safety("M78"))
     func garbageInTheMiddle() async throws {
         let files = Dictionary(uniqueKeysWithValues: (0..<60).map { ("src/file\($0).txt", "contents \($0)") })
         let fixture = try CrashFixture(files: files)

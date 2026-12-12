@@ -47,7 +47,7 @@ struct StoreRemovalTests {
         }
     }
 
-    @Test("cleanup deletes uchg, ACL-protected and read-only copies; the files their symlinks point to are untouched")
+    @Test("cleanup deletes uchg, ACL-protected and read-only copies; the files their symlinks point to are untouched", .safety("M60", "M61", "R1"))
     func cleanupUnlocksWithoutFollowing() async throws {
         try await StoreFixture.with { fixture in
             try Self.lockedFolder(fixture)
@@ -79,7 +79,7 @@ struct StoreRemovalTests {
         }
     }
 
-    @Test("the startup check removes an interrupted snapshot full of locked copies without following its symlinks")
+    @Test("the startup check removes an interrupted snapshot full of locked copies without following its symlinks", .safety("M60", "M61"))
     func startupCheckUnlocksWithoutFollowing() async throws {
         let fixture = try await StoreFixture()
         try Self.lockedFolder(fixture)
@@ -102,7 +102,7 @@ struct StoreRemovalTests {
         try await restarted.journal.close()
     }
 
-    @Test("a folder copy keeps its own mode, flags and ACL after a copy inside it is deleted")
+    @Test("a folder copy keeps its own mode, flags and ACL after a copy inside it is deleted", .safety("M60"))
     func parentRelocked() async throws {
         try await StoreFixture.with(files: ["ro/a.txt": "a", "ro/b.txt": "b"]) { fixture in
             try denyDelete(fixture.path("ro"))

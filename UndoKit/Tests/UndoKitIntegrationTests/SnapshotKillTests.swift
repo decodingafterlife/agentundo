@@ -67,7 +67,7 @@ func runAndKill(_ arguments: [String],
 
 @Suite("Snapshot store killed with SIGKILL", .temporaryAPFSVolume, .timeLimit(.minutes(5)))
 struct SnapshotKillTests {
-    @Test("an agent killed while copying or after publishing leaves no trace once restarted",
+    @Test("an agent killed while copying or after publishing leaves no trace once restarted", .safety("M69"),
           arguments: ["copies:50", "published"])
     func killedMidSnapshot(_ point: String) async throws {
         let volume = try TemporaryAPFSVolume.requireCurrent()

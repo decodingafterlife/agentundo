@@ -104,7 +104,7 @@ struct JournalTests {
         #expect(atS3?.supersededAt == nil)
     }
 
-    @Test("all metadata round-trips exactly, including extreme file times")
+    @Test("all metadata round-trips exactly, including extreme file times", .safety("R5"))
     func metadataRoundTrips() async throws {
         let fixture = try await JournalFixture.make()
         let folder = try await fixture.journal.addFolder(path: "/tmp/project", caseSensitive: false)
@@ -127,7 +127,7 @@ struct JournalTests {
         #expect(entry.issue == .metadataNotPreserved)
     }
 
-    @Test("a case-only rename is the same path on a case-insensitive volume")
+    @Test("a case-only rename is the same path on a case-insensitive volume", .safety("M33"))
     func caseOnlyRenameInsensitive() async throws {
         let fixture = try await JournalFixture.make()
         let journal = fixture.journal
@@ -143,7 +143,7 @@ struct JournalTests {
         #expect(try await journal.tree(folder: folder.id, at: s2.id).map(\.relativePath) == ["foo"])
     }
 
-    @Test("Foo and foo are different paths on a case-sensitive volume")
+    @Test("Foo and foo are different paths on a case-sensitive volume", .safety("M33"))
     func caseSensitiveVolume() async throws {
         let fixture = try await JournalFixture.make()
         let journal = fixture.journal
@@ -154,7 +154,7 @@ struct JournalTests {
         #expect(try await journal.entry("FOO", folder: folder.id, at: snapshot.id) == nil)
     }
 
-    @Test("composed and decomposed forms are one path, and the stored name keeps its exact form",
+    @Test("composed and decomposed forms are one path, and the stored name keeps its exact form", .safety("M33"),
           arguments: [false, true])
     func normalizationForms(caseSensitive: Bool) async throws {
         let fixture = try await JournalFixture.make()
@@ -258,7 +258,7 @@ struct JournalTests {
 
     // MARK: Retention
 
-    @Test("retention windows: 7 days free, 30 days Pro")
+    @Test("retention windows: 7 days free, 30 days Pro", .safety("M24"))
     func retentionWindows() async throws {
         #expect(RetentionPolicy.standard == RetentionPolicy(freeDays: 7, proDays: 30))
         let fixture = try await JournalFixture.make()
@@ -267,7 +267,7 @@ struct JournalTests {
         #expect(await fixture.journal.restorableSince(tier: .pro) == now.addingTimeInterval(-30 * day))
     }
 
-    @Test("a file unchanged for 60 days and deleted yesterday can still be restored", arguments: [LicenseTier.free, .pro])
+    @Test("a file unchanged for 60 days and deleted yesterday can still be restored", .safety("M31"), arguments: [LicenseTier.free, .pro])
     func unchangedThenDeletedIsRestorable(tier: LicenseTier) async throws {
         let fixture = try await JournalFixture.make()
         let journal = fixture.journal
@@ -286,7 +286,7 @@ struct JournalTests {
         #expect(entry?.storedPath == "base/old.txt")
     }
 
-    @Test("Rule 2: latest copy never pruned", arguments: [LicenseTier.free, .pro])
+    @Test("Rule 2: latest copy never pruned", .safety("R2", "M23"), arguments: [LicenseTier.free, .pro])
     func rule2_latestCopyNeverPruned(tier: LicenseTier) async throws {
         let fixture = try await JournalFixture.make()
         let journal = fixture.journal
@@ -323,7 +323,7 @@ struct JournalTests {
         }
     }
 
-    @Test("a copy shared by a renamed path is kept while any entry refers to it")
+    @Test("a copy shared by a renamed path is kept while any entry refers to it", .safety("R2", "M32"))
     func sharedCopiesKept() async throws {
         let fixture = try await JournalFixture.make()
         let journal = fixture.journal

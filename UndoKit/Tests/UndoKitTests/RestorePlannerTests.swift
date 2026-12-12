@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Testing
+import UndoTestSupport
 @testable import UndoKit
 
 /// The planner on its own, with metadata a test user cannot create on disk (system locks, items of
@@ -47,7 +48,7 @@ struct RestorePlannerTests {
             latest: [:], disk: disk, rootKeys: nil, gapNotice: nil, user: user))
     }
 
-    @Test("a file locked by the system (schg or sappnd) is never replaced or deleted, and is reported")
+    @Test("a file locked by the system (schg or sappnd) is never replaced or deleted, and is reported", .safety("M45"))
     func systemLockedItems() {
         for flag in [UInt32(SF_IMMUTABLE), UInt32(SF_APPEND)] {
             let plan = Self.plan(then: [Self.entry("a.txt")],
@@ -58,7 +59,7 @@ struct RestorePlannerTests {
         }
     }
 
-    @Test("nothing is created, replaced or deleted in a folder locked by the system")
+    @Test("nothing is created, replaced or deleted in a folder locked by the system", .safety("M45"))
     func inSystemLockedFolder() {
         let plan = Self.plan(then: [Self.entry("box", .dir, id: 1), Self.entry("box/a.txt", id: 2), Self.entry("box/b.txt", id: 3)],
                              now: [Self.item("box", .dir, flags: UInt32(SF_IMMUTABLE), inode: 300),
@@ -68,7 +69,7 @@ struct RestorePlannerTests {
         #expect(Set(plan.cannot.map(\.reason)) == [.systemLocked])
     }
 
-    @Test("items of another owner, or in a folder of another owner, are never changed, and are reported")
+    @Test("items of another owner, or in a folder of another owner, are never changed, and are reported", .safety("M45"))
     func otherOwner() {
         let plan = Self.plan(then: [Self.entry("theirs.txt", id: 1), Self.entry("shared", .dir, id: 2), Self.entry("shared/x.txt", id: 3)],
                              now: [Self.item("theirs.txt", owner: Self.otherUser),
@@ -80,7 +81,7 @@ struct RestorePlannerTests {
         #expect(Set(plan.cannot.map(\.reason)) == [.otherOwner])
     }
 
-    @Test("a folder created after the time that holds a system-locked file is kept, while the rest of it is deleted")
+    @Test("a folder created after the time that holds a system-locked file is kept, while the rest of it is deleted", .safety("M45"))
     func systemLockedInsideDeletedFolder() {
         let plan = Self.plan(then: [],
                              now: [Self.item("later", .dir, inode: 300), Self.item("later/locked.txt", flags: UInt32(SF_IMMUTABLE)),
@@ -90,7 +91,7 @@ struct RestorePlannerTests {
                                 RestoreCannot(path: "later/locked.txt", reason: .systemLocked)])
     }
 
-    @Test("a folder of another owner that would become a file keeps its contents and is reported")
+    @Test("a folder of another owner that would become a file keeps its contents and is reported", .safety("M45"))
     func otherOwnerFolderKindChange() {
         let plan = Self.plan(then: [Self.entry("x")],
                              now: [Self.item("x", .dir, owner: Self.otherUser, inode: 300), Self.item("x/in.txt", inode: 201)])
@@ -98,7 +99,7 @@ struct RestorePlannerTests {
         #expect(plan.cannot.contains(RestoreCannot(path: "x", reason: .otherOwner)))
     }
 
-    @Test("user locks and a \u{201C}deny delete\u{201D} ACL only mark an action as locked; system locks make it impossible")
+    @Test("user locks and a \u{201C}deny delete\u{201D} ACL only mark an action as locked; system locks make it impossible", .safety("M45"))
     func userLocksAreConfirmable() {
         var denied = Self.item("acl.txt", inode: 202)
         denied.deniesDelete = true

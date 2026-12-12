@@ -39,7 +39,7 @@ struct SnapshotStoreTests {
 
     // MARK: Baseline
 
-    @Test("a baseline copies every file byte for byte and records the folder as it is")
+    @Test("a baseline copies every file byte for byte and records the folder as it is", .safety("R2"))
     func baselineCopiesEverything() async throws {
         let files = ["a.txt": "alpha", "src/main.swift": "print(1)", "src/deep/er/x.txt": "x", "empty.txt": "",
                      ".git/HEAD": "ref: refs/heads/main", "node_modules/left-pad/index.js": "ignored"]
@@ -69,7 +69,7 @@ struct SnapshotStoreTests {
         }
     }
 
-    @Test("copies keep mode, flags, dates to the nanosecond, extended attributes, resource fork, ACL and symlinks")
+    @Test("copies keep mode, flags, dates to the nanosecond, extended attributes, resource fork, ACL and symlinks", .safety("R5"))
     func metadataIsPreserved() async throws {
         try await StoreFixture.with(files: ["plain.txt": "plain", "locked.txt": "locked", "dir/child.txt": "child"]) { fixture in
             let plain = fixture.path("plain.txt")
@@ -123,7 +123,7 @@ struct SnapshotStoreTests {
         }
     }
 
-    @Test("a 100 MB file's copy uses almost no space, and editing the original leaves the copy as it was",
+    @Test("a 100 MB file's copy uses almost no space, and editing the original leaves the copy as it was", .safety("M06"),
           .temporaryAPFSVolume(sizeMegabytes: 400))
     func largeFileIsCloned() async throws {
         try await StoreFixture.with { fixture in try await ExclusiveTestWork.run {
@@ -155,7 +155,7 @@ struct SnapshotStoreTests {
         } }
     }
 
-    @Test("names keep their exact bytes: composed and decomposed accents, emoji, spaces")
+    @Test("names keep their exact bytes: composed and decomposed accents, emoji, spaces", .safety("M33"))
     func exactNames() async throws {
         let names = ["caf\u{E9}-composed.txt", "cafe\u{301}-decomposed.txt", "emoji-\u{1F642}.txt", "with space.txt"]
         try await StoreFixture.with { fixture in
@@ -232,7 +232,7 @@ struct SnapshotStoreTests {
 
     // MARK: Ignore rules
 
-    @Test("ignored folders are never opened or copied; .git is copied")
+    @Test("ignored folders are never opened or copied; .git is copied", .safety("R10", "M63"))
     func ignoredNeverOpened() async throws {
         let files = ["src/a.txt": "a", ".git/HEAD": "ref", "node_modules/pkg/index.js": "js", "x.tmp": "tmp",
                      "sub/.DS_Store": "ds", "node_modules/locked/inner.txt": "secret"]
@@ -249,7 +249,7 @@ struct SnapshotStoreTests {
         }
     }
 
-    @Test("Rule 10: changing ignore rules never records deletions; removing a rule copies the newly included paths")
+    @Test("Rule 10: changing ignore rules never records deletions; removing a rule copies the newly included paths", .safety("R10", "M64", "M65"))
     func rule10_ruleChangesNeverRecordDeletions() async throws {
         let files = ["app.log": "log 1", "keep.txt": "keep", "gone.txt": "gone", "logs/old.log": "old"]
         try await StoreFixture.with(files: files) { fixture in
@@ -284,7 +284,7 @@ struct SnapshotStoreTests {
         }
     }
 
-    @Test("the engine's own data inside a folder is never walked into, whatever the rules say")
+    @Test("the engine's own data inside a folder is never walked into, whatever the rules say", .safety("R9", "M59"))
     func engineDataSkipped() async throws {
         try await StoreFixture.with(files: ["a.txt": "a", "EngineData/store/x": "copy"]) { fixture in
             let partial = try fixture.volume.makeScratchDirectory(named: "partial").path
@@ -300,7 +300,7 @@ struct SnapshotStoreTests {
 
     // MARK: What cannot be copied
 
-    @Test("iCloud dataless files and folders are never opened or cloned, and are flagged")
+    @Test("iCloud dataless files and folders are never opened or cloned, and are flagged", .safety("M58"))
     func datalessSkipped() async throws {
         let hooks = StoreTestHooks(isDataless: { $0 == "cloud/remote.pdf" || $0 == "cloud-dir" })
         let files = ["cloud/remote.pdf": "would download", "cloud/local.txt": "here", "cloud-dir/x.txt": "x"]
@@ -320,7 +320,7 @@ struct SnapshotStoreTests {
         }
     }
 
-    @Test("store work runs with dataless-file downloads turned off")
+    @Test("store work runs with dataless-file downloads turned off", .safety("M58"))
     func materializationOff() async throws {
         let policy = try await StoreFiles.perform {
             getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
@@ -328,7 +328,7 @@ struct SnapshotStoreTests {
         #expect(policy == IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
     }
 
-    @Test("unreadable files and folders are flagged and the rest is copied")
+    @Test("unreadable files and folders are flagged and the rest is copied", .safety("M67"))
     func unreadableFlagged() async throws {
         try await StoreFixture.with(files: ["ok.txt": "ok", "secret.txt": "s", "private/inner.txt": "i"]) { fixture in
             #expect(chmod(fixture.path("secret.txt"), 0) == 0)
@@ -344,7 +344,7 @@ struct SnapshotStoreTests {
         }
     }
 
-    @Test("FIFOs are skipped and another volume mounted inside the folder is not walked into")
+    @Test("FIFOs are skipped and another volume mounted inside the folder is not walked into", .safety("M68"))
     func specialFilesAndMounts() async throws {
         try await StoreFixture.with(files: ["a.txt": "a"]) { fixture in
             #expect(mkfifo(fixture.path("pipe"), 0o600) == 0)
@@ -368,7 +368,7 @@ struct SnapshotStoreTests {
 
     // MARK: Clones only
 
-    @Test("EXDEV and ENOTSUP from cloning fail the snapshot; nothing is copied in full and nothing is left behind",
+    @Test("EXDEV and ENOTSUP from cloning fail the snapshot; nothing is copied in full and nothing is left behind", .safety("M71"),
           arguments: [EXDEV, ENOTSUP])
     func cloneErrorsFail(_ code: Int32) async throws {
         let hooks = StoreTestHooks(cloneError: { $0 == "b.txt" ? code : nil })
@@ -384,7 +384,7 @@ struct SnapshotStoreTests {
         }
     }
 
-    @Test("a real EXDEV: copying into a store on another volume fails before anything is copied")
+    @Test("a real EXDEV: copying into a store on another volume fails before anything is copied", .safety("M70", "M71"))
     func realCrossVolume() async throws {
         let other = try await TemporaryAPFSVolume.create()
         do {
@@ -406,7 +406,7 @@ struct SnapshotStoreTests {
         try await other.destroy()
     }
 
-    @Test("a real ENOTSUP on HFS+: nothing is copied, and watching a folder there is refused")
+    @Test("a real ENOTSUP on HFS+: nothing is copied, and watching a folder there is refused", .safety("M71", "M70"))
     func realHFSPlus() async throws {
         let hfs = try await TemporaryAPFSVolume.create(fileSystem: .hfsPlus)
         do {
@@ -437,7 +437,7 @@ struct SnapshotStoreTests {
         try await hfs.destroy()
     }
 
-    @Test("when cloning fails otherwise, copyfile clones instead: no extra space, dates kept")
+    @Test("when cloning fails otherwise, copyfile clones instead: no extra space, dates kept", .safety("R5"))
     func copyfileFallback() async throws {
         let hooks = StoreTestHooks(cloneError: { $0 == "big.bin" ? EIO : nil })
         try await StoreFixture.with(hooks: hooks) { fixture in
@@ -461,7 +461,7 @@ struct SnapshotStoreTests {
 
     // MARK: Which folders can be watched
 
-    @Test("folders on another volume, containing the engine's data or inside it are refused, also through symlinks")
+    @Test("folders on another volume, containing the engine's data or inside it are refused, also through symlinks", .safety("R9", "M59", "M70"))
     func refusals() async throws {
         let other = try await TemporaryAPFSVolume.create()
         do {
@@ -520,7 +520,7 @@ struct SnapshotStoreTests {
 
     // MARK: The store itself
 
-    @Test("the store is named .noindex for Spotlight and carries a sticky Time Machine exclusion")
+    @Test("the store is named .noindex for Spotlight and carries a sticky Time Machine exclusion", .safety("M62"))
     func storeExcludedFromIndexingAndBackups() async throws {
         try await StoreFixture.with { fixture in
             let root = fixture.locations.storeRoot
@@ -564,7 +564,7 @@ struct SnapshotStoreTests {
 
 @Suite("Snapshot store on a case-sensitive volume", .temporaryAPFSVolume(caseSensitive: true), .timeLimit(.minutes(5)))
 struct SnapshotStoreCaseSensitiveTests {
-    @Test("names differing only in case are two files, each copied")
+    @Test("names differing only in case are two files, each copied", .safety("M33"))
     func caseOnlyDifferences() async throws {
         try await StoreFixture.with(files: ["README.md": "upper", "readme.md": "lower"]) { fixture in
             let (folder, result) = try await fixture.store.watch(fixture.watched)

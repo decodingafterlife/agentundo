@@ -98,7 +98,7 @@ extension StoreFixture {
 
 @Suite("Restore", .temporaryAPFSVolume(sizeMegabytes: 300), .timeLimit(.minutes(5)))
 struct RestoreTests {
-    @Test("an edited file gets back its bytes, mode, flags, dates (ns), xattrs and ACL; the restore can be undone")
+    @Test("an edited file gets back its bytes, mode, flags, dates (ns), xattrs and ACL; the restore can be undone", .safety("M01", "M34", "M35", "M72", "R3", "R5"))
     func editedFile() async throws {
         try await StoreFixture.with(files: ["a.txt": "version one"]) { fixture in
             let path = fixture.path("a.txt")
@@ -192,7 +192,7 @@ struct RestoreTests {
         }
     }
 
-    @Test("a folder restore replaces, re-creates and deletes; what it deletes is saved first and the undo brings it back")
+    @Test("a folder restore replaces, re-creates and deletes; what it deletes is saved first and the undo brings it back", .safety("M36", "R3"))
     func folderRestore() async throws {
         try await StoreFixture.with(files: ["a.txt": "a1", "b.txt": "b1", "src/c.txt": "c1"]) { fixture in
             let (folder, _) = try await fixture.store.watch(fixture.watched)
@@ -237,7 +237,7 @@ struct RestoreTests {
         }
     }
 
-    @Test("dry run without pending changes: nothing changes on disk (ctime included) and no restore records are written")
+    @Test("dry run without pending changes: nothing changes on disk (ctime included) and no restore records are written", .safety("M37", "R1"))
     func dryRun() async throws {
         try await StoreFixture.with(files: ["a.txt": "a1", "dir/b.txt": "b1"]) { fixture in
             let (folder, _) = try await fixture.store.watch(fixture.watched)
@@ -255,7 +255,7 @@ struct RestoreTests {
         }
     }
 
-    @Test("the folder changed after the preview: the restore refuses, writes nothing, and the new file survives")
+    @Test("the folder changed after the preview: the restore refuses, writes nothing, and the new file survives", .safety("M38"))
     func planChanged() async throws {
         try await StoreFixture.with(files: ["a.txt": "a1"]) { fixture in
             let (folder, _) = try await fixture.store.watch(fixture.watched)
@@ -276,7 +276,7 @@ struct RestoreTests {
         }
     }
 
-    @Test("a file changed between the saving and its replacement is skipped and reported, with its newer version kept")
+    @Test("a file changed between the saving and its replacement is skipped and reported, with its newer version kept", .safety("M39"))
     func changedDuringRestore() async throws {
         let path = Locked<String?>(nil)
         let hooks = StoreTestHooks(afterBeforeSnapshot: {
@@ -301,7 +301,7 @@ struct RestoreTests {
         }
     }
 
-    @Test("Rule 10: a restore never reads, changes or deletes ignored paths, and keeps folders that hold them")
+    @Test("Rule 10: a restore never reads, changes or deletes ignored paths, and keeps folders that hold them", .safety("R10", "M40", "M66"))
     func rule10_restoreNeverTouchesIgnoredPaths() async throws {
         try await StoreFixture.with(files: ["a.txt": "a1", "node_modules/pkg/index.js": "v1"]) { fixture in
             let (folder, _) = try await fixture.store.watch(fixture.watched)
@@ -325,7 +325,7 @@ struct RestoreTests {
         }
     }
 
-    @Test("symlinks are restored as links, never followed; a folder replaced by a symlink is never written through")
+    @Test("symlinks are restored as links, never followed; a folder replaced by a symlink is never written through", .safety("M41", "R5"))
     func symlinks() async throws {
         try await StoreFixture.with(files: ["a.txt": "a", "d/f.txt": "inside"]) { fixture in
             #expect(symlink("a.txt", fixture.path("link")) == 0)
@@ -355,7 +355,7 @@ struct RestoreTests {
         }
     }
 
-    @Test("names come back with their exact bytes: Unicode form and case")
+    @Test("names come back with their exact bytes: Unicode form and case", .safety("M42"))
     func exactNames() async throws {
         let composed = "caf\u{E9}.txt", decomposed = "cafe\u{301}.txt"
         try await StoreFixture.with(files: [composed: "c", "Readme.md": "r"]) { fixture in
@@ -372,7 +372,7 @@ struct RestoreTests {
         }
     }
 
-    @Test("locked files are skipped unless unlocking is confirmed; then they are replaced and the folder lock is put back")
+    @Test("locked files are skipped unless unlocking is confirmed; then they are replaced and the folder lock is put back", .safety("M43"))
     func lockedItems() async throws {
         try await StoreFixture.with(files: ["a.txt": "a1", "box/b.txt": "b1"]) { fixture in
             let (folder, _) = try await fixture.store.watch(fixture.watched)
@@ -410,7 +410,7 @@ struct RestoreTests {
         }
     }
 
-    @Test("a file whose ACL denies deleting it is skipped like a locked one; with unlocking it is replaced and the undo puts the ACL back")
+    @Test("a file whose ACL denies deleting it is skipped like a locked one; with unlocking it is replaced and the undo puts the ACL back", .safety("M44"))
     func denyDeleteACL() async throws {
         try await StoreFixture.with(files: ["a.txt": "a1", "gone-later.txt": "g"]) { fixture in
             let (folder, _) = try await fixture.store.watch(fixture.watched)
@@ -455,7 +455,7 @@ struct RestoreTests {
         }
     }
 
-    @Test("a read-only file is replaced; a file in a read-only folder is reported and left alone")
+    @Test("a read-only file is replaced; a file in a read-only folder is reported and left alone", .safety("M43"))
     func readOnly() async throws {
         try await StoreFixture.with(files: ["ro.txt": "r1", "shut/x.txt": "x1"]) { fixture in
             let (folder, _) = try await fixture.store.watch(fixture.watched)
@@ -475,7 +475,7 @@ struct RestoreTests {
         }
     }
 
-    @Test("entries without a usable copy (missing, dataless, unreadable) are reported and the current files left alone")
+    @Test("entries without a usable copy (missing, dataless, unreadable) are reported and the current files left alone", .safety("M46"))
     func unrestorableCopies() async throws {
         let evicted = Locked(true)
         let hooks = StoreTestHooks(isDataless: { $0 == "cloud.txt" && evicted.value })
@@ -516,7 +516,7 @@ struct RestoreTests {
         }
     }
 
-    @Test("a time while AgentUndo was not running shows the gap warning")
+    @Test("a time while AgentUndo was not running shows the gap warning", .safety("M22"))
     func gapWarning() async throws {
         try await StoreFixture.with(files: ["a.txt": "a"]) { fixture in
             _ = try await fixture.journal.beginRun()
@@ -533,7 +533,7 @@ struct RestoreTests {
         }
     }
 
-    @Test("kind changes: folder to file, file to folder, file to symlink; the path is replaced in one swap")
+    @Test("kind changes: folder to file, file to folder, file to symlink; the path is replaced in one swap", .safety("M05", "M47"))
     func kindChanges() async throws {
         try await StoreFixture.with(files: ["was-dir/x.txt": "x", "was-file": "f", "was-file2": "g"]) { fixture in
             let (folder, _) = try await fixture.store.watch(fixture.watched)
@@ -560,7 +560,7 @@ struct RestoreTests {
         }
     }
 
-    @Test("a failed step leaves a partial report, the restore_incomplete alert and an undo that works")
+    @Test("a failed step leaves a partial report, the restore_incomplete alert and an undo that works", .safety("M48", "R3"))
     func injectedFailure() async throws {
         let hooks = StoreTestHooks(restoreError: { $0 == "b.txt" ? EIO : nil })
         try await StoreFixture.with(hooks: hooks, files: ["a.txt": "a1", "b.txt": "b1", "c.txt": "c1"]) { fixture in
@@ -580,12 +580,90 @@ struct RestoreTests {
         }
     }
 
-    @Test("restore temporary names are always ignored, whatever the folder's rules")
+    @Test("restore temporary names are always ignored, whatever the folder's rules", .safety("M50"))
     func temporaryPrefixIgnored() throws {
         let rules = try IgnoreRules("", caseSensitive: true)
         #expect(try rules.isIgnored(".agentundo-restore-ABC-1", isDirectory: false))
         #expect(try rules.isIgnored("src/.agentundo-restore-ABC-2/inner.txt", isDirectory: false))
         #expect(try !rules.isIgnored("src/agentundo-restore.txt", isDirectory: false))
+    }
+
+    @Test("a deleted file comes back with its permissions and its modification and creation dates", .safety("M02", "M72"))
+    func deletedFileKeepsMetadata() async throws {
+        try await StoreFixture.with(files: ["notes.txt": "keep me"]) { fixture in
+            let path = fixture.path("notes.txt")
+            #expect(chmod(path, 0o600) == 0)
+            try setDates(path, modified: timespec(tv_sec: 1_650_000_000, tv_nsec: 111_222_333),
+                         created: timespec(tv_sec: 1_550_000_000, tv_nsec: 444_555_666))
+            let then = try lstatOf(path)
+            let (folder, _) = try await fixture.store.watch(fixture.watched)
+            let target = fixture.markTarget()
+            try remove(path)
+            try await fixture.captureAll(folder.id)
+            _ = fixture.later()
+
+            let report = try await fixture.restore(folder.id, .paths(["notes.txt"]), to: .time(target))
+            #expect(report.isComplete, "\(report.notRestored)")
+            #expect(try contents(path) == "keep me")
+            let now = try lstatOf(path)
+            #expect(now.st_mode == then.st_mode)
+            #expect(FileTime(now.st_mtimespec) == FileTime(then.st_mtimespec))
+            #expect(FileTime(now.st_birthtimespec) == FileTime(then.st_birthtimespec))
+            try await fixture.expectHistoryMatchesDisk(folder.id)
+        }
+    }
+
+    @Test("a renamed file restored to before the rename: the old name is back and the new name is kept", .safety("M04"))
+    func renameRestoredToBefore() async throws {
+        try await StoreFixture.with(files: ["old.txt": "original", "other.txt": "o"]) { fixture in
+            let (folder, _) = try await fixture.store.watch(fixture.watched)
+            let target = fixture.markTarget()
+            #expect(rename(fixture.path("old.txt"), fixture.path("new.txt")) == 0)
+            try fixture.write("new.txt", "original, then edited under its new name")
+            try await fixture.captureAll(folder.id)
+            _ = fixture.later()
+
+            let report = try await fixture.restore(folder.id, .paths(["old.txt"]), to: .time(target))
+            #expect(report.isComplete, "\(report.notRestored)")
+            #expect(try contents(fixture.path("old.txt")) == "original")
+            #expect(try contents(fixture.path("new.txt")) == "original, then edited under its new name")
+            try await fixture.expectHistoryMatchesDisk(folder.id)
+        }
+    }
+
+    @Test("Rule 1: watching, captures, a full rescan, rule changes, a dry run and cleanup never change the watched folder (ctime included)",
+          .safety("R1"))
+    func rule1_onlyRestoresChangeTheFolder() async throws {
+        try await StoreFixture.with(files: ["a.txt": "a1", "keep.txt": "k", "shut/x.txt": "x", "src/main.swift": "print(1)",
+                                            "node_modules/pkg/index.js": "ignored"]) { fixture in
+            try setExtendedAttribute(fixture.path("a.txt"), "com.example.tag", Data("t".utf8))
+            #expect(symlink("a.txt", fixture.path("link")) == 0)
+            let (folder, _) = try await fixture.store.watch(fixture.watched)
+            fixture.clock.advance(by: 86_400)
+            try fixture.write("a.txt", "a2")
+            #expect(chflags(fixture.path("keep.txt"), UInt32(UF_IMMUTABLE)) == 0)
+            #expect(chmod(fixture.path("shut"), 0o555) == 0)
+            defer {
+                chflags(fixture.path("keep.txt"), 0)
+                chmod(fixture.path("shut"), 0o755)
+            }
+            try await fixture.captureAll(folder.id)
+            let before = try statTree(fixture.watched)
+
+            // Everything the engine does to a watched folder short of a confirmed restore.
+            fixture.clock.advance(by: 60)
+            _ = try await fixture.store.rescan(folder: folder.id, eventID: nil, deviceUUID: nil)
+            _ = try await fixture.store.capture(folder: folder.id, paths: ["a.txt", "shut", "src", "link"])
+            _ = try await fixture.store.setIgnoreRules(folder.ignoreRules + "\n*.swift\n", folder: folder.id)
+            _ = try await fixture.store.setIgnoreRules(folder.ignoreRules, folder: folder.id)
+            _ = try await fixture.plan(folder.id, to: .snapshot(try #require(try await fixture.journal.snapshots(folder: folder.id).first).id))
+            fixture.clock.advance(by: 31 * 86_400)
+            let cleanup = try await fixture.store.cleanup(license: .confirmed(.pro))
+            #expect(cleanup.deletedCopies >= 1)
+
+            #expect(try statTree(fixture.watched) == before)
+            try await fixture.expectHistoryMatchesDisk(folder.id)
+        }
     }
 }
 
@@ -640,7 +718,7 @@ struct RestoreWatcherTests {
         return (watcher, folder)
     }
 
-    @Test("dry run with and without pending changes: the pending ones may be recorded, but nothing changes on disk and no restore records are written",
+    @Test("dry run with and without pending changes: the pending ones may be recorded, but nothing changes on disk and no restore records are written", .safety("M37", "R1"),
           arguments: [false, true])
     func dryRun(pending: Bool) async throws {
         try await StoreFixture.with(files: ["a.txt": "a1", "dir/b.txt": "b1"]) { fixture in
@@ -670,7 +748,7 @@ struct RestoreWatcherTests {
         }
     }
 
-    @Test("a restore under a running watcher records no temporary paths, and nothing more over the next 5 s")
+    @Test("a restore under a running watcher records no temporary paths, and nothing more over the next 5 s", .safety("M50"))
     func noTemporaryPathsRecorded() async throws {
         try await StoreFixture.with(files: ["a.txt": "a1", "was-file": "f", "dir/c.txt": "c1"]) { fixture in
             let (watcher, folder) = try await watching(fixture)

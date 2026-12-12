@@ -28,7 +28,7 @@ extension StoreFixture {
 
 @Suite("Cleanup", .temporaryAPFSVolume(sizeMegabytes: 300), .timeLimit(.minutes(5)))
 struct CleanupTests {
-    @Test("Rule 2: after 31 days on Pro, old copies are gone, the latest copy of every file is kept and restorable")
+    @Test("Rule 2: after 31 days on Pro, old copies are gone, the latest copy of every file is kept and restorable", .safety("R2", "M23"))
     func rule2_proAfter31Days() async throws {
         try await StoreFixture.with(files: ["a.txt": "a1", "b.txt": "b1", "keep.txt": "k"]) { fixture in
             let (folder, baseline) = try await fixture.store.watch(fixture.watched)
@@ -64,7 +64,7 @@ struct CleanupTests {
         }
     }
 
-    @Test("no license key is confirmed Free (7 days); a key that cannot be verified keeps the Pro window (30 days)")
+    @Test("no license key is confirmed Free (7 days); a key that cannot be verified keeps the Pro window (30 days)", .safety("M24"))
     func licenseWindows() async throws {
         try await StoreFixture.with(files: ["a.txt": "a1"]) { fixture in
             let (folder, baseline) = try await fixture.store.watch(fixture.watched)
@@ -87,7 +87,7 @@ struct CleanupTests {
         }
     }
 
-    @Test("a file unchanged for 60 days and deleted yesterday is still restorable after cleanup (Free and Pro)",
+    @Test("a file unchanged for 60 days and deleted yesterday is still restorable after cleanup (Free and Pro)", .safety("M31"),
           arguments: [LicenseStatus.noKey, .confirmed(.pro)])
     func longUnchangedThenDeleted(_ license: LicenseStatus) async throws {
         try await StoreFixture.with(files: ["old.txt": "sixty days old"]) { fixture in
@@ -109,7 +109,7 @@ struct CleanupTests {
         }
     }
 
-    @Test("a renamed folder's files stay restorable after the old path's history is pruned")
+    @Test("a renamed folder's files stay restorable after the old path's history is pruned", .safety("M32"))
     func renamedFolder() async throws {
         try await StoreFixture.with(files: ["src/a.c": "a", "src/b.c": "b"]) { fixture in
             let (folder, _) = try await fixture.store.watch(fixture.watched)
@@ -131,7 +131,7 @@ struct CleanupTests {
         }
     }
 
-    @Test("a copy a previewed restore needs is pruned before confirmation: the restore refuses (plan changed) and nothing changes")
+    @Test("a copy a previewed restore needs is pruned before confirmation: the restore refuses (plan changed) and nothing changes", .safety("M25"))
     func previewedRestorePruned() async throws {
         try await StoreFixture.with(files: ["a.txt": "a1"]) { fixture in
             let (folder, baseline) = try await fixture.store.watch(fixture.watched)
@@ -162,7 +162,7 @@ struct CleanupTests {
         }
     }
 
-    @Test("a restore and a cleanup started together run one after the other, and both succeed")
+    @Test("a restore and a cleanup started together run one after the other, and both succeed", .safety("M26"))
     func restoreDuringCleanup() async throws {
         try await StoreFixture.with(files: ["a.txt": "a1", "b.txt": "b1"]) { fixture in
             let (folder, _) = try await fixture.store.watch(fixture.watched)
@@ -187,7 +187,7 @@ struct CleanupTests {
         }
     }
 
-    @Test("the copy check flags missing and damaged copies, leaves copies in unreadable store folders unjudged, and raises the alert")
+    @Test("the copy check flags missing and damaged copies, leaves copies in unreadable store folders unjudged, and raises the alert", .safety("M27", "R6"))
     func copyCheck() async throws {
         try await StoreFixture.with(files: ["a.txt": "aaaa", "b.txt": "bbbb", "c.txt": "cccc", "sub/d.txt": "dddd"]) { fixture in
             let (folder, baseline) = try await fixture.store.watch(fixture.watched)
@@ -215,7 +215,7 @@ struct CleanupTests {
         }
     }
 
-    @Test("the scheduler on the real engine: cleanup, a backup and maintenance.json; under 2 GB free the disk_low alert, even when nothing is freed")
+    @Test("the scheduler on the real engine: cleanup, a backup and maintenance.json; under 2 GB free the disk_low alert, even when nothing is freed", .safety("M29", "R6"))
     func scheduledOnEngine() async throws {
         try await StoreFixture.with(files: ["a.txt": "a"]) { fixture in
             _ = try await fixture.store.watch(fixture.watched)
@@ -259,7 +259,7 @@ extension StoreFixture {
 
 @Suite("Cleanup killed with SIGKILL", .temporaryAPFSVolume, .timeLimit(.minutes(5)))
 struct CleanupKillTests {
-    @Test("an agent killed after pruning, before deleting copies: the next start deletes them and keeps every latest copy")
+    @Test("an agent killed after pruning, before deleting copies: the next start deletes them and keeps every latest copy", .safety("M28", "R2"))
     func killedAfterPrune() async throws {
         let volume = try TemporaryAPFSVolume.requireCurrent()
         let locations = try volume.makeEngineLocations()

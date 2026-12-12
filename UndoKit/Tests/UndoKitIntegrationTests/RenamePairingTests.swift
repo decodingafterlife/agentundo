@@ -85,7 +85,7 @@ func diskTree(_ root: String, rules: IgnoreRules) throws -> [String: EntryKind] 
 
 @Suite("Renames and exact names in captures", .temporaryAPFSVolume(sizeMegabytes: 300), .timeLimit(.minutes(5)))
 struct RenamePairingTests {
-    @Test("a renamed file is a deletion with movedTo and a new entry with movedFrom, with its own new clone")
+    @Test("a renamed file is a deletion with movedTo and a new entry with movedFrom, with its own new clone", .safety("M12"))
     func fileRename() async throws {
         try await StoreFixture.with(files: ["old.txt": "contents", "keep.txt": "same"]) { fixture in
             let (folder, baseline) = try await fixture.store.watch(fixture.watched)
@@ -105,7 +105,7 @@ struct RenamePairingTests {
         }
     }
 
-    @Test("a renamed folder pairs itself and every item inside it")
+    @Test("a renamed folder pairs itself and every item inside it", .safety("M12"))
     func folderRename() async throws {
         try await StoreFixture.with { fixture in
             for index in 0..<200 { try fixture.write("lib/sub\(index % 4)/f\(index).txt", "file \(index)") }
@@ -121,7 +121,7 @@ struct RenamePairingTests {
         }
     }
 
-    @Test("a renamed and edited file is still a rename, and its new content is what is copied")
+    @Test("a renamed and edited file is still a rename, and its new content is what is copied", .safety("M12"))
     func renamedAndEdited() async throws {
         try await StoreFixture.with(files: ["a.txt": "one"]) { fixture in
             let (folder, _) = try await fixture.store.watch(fixture.watched)
@@ -136,7 +136,7 @@ struct RenamePairingTests {
 
     // MARK: What must not be taken for a rename
 
-    @Test("two identical files: the one renamed is paired by inode, the one deleted is not")
+    @Test("two identical files: the one renamed is paired by inode, the one deleted is not", .safety("M13"))
     func identicalFiles() async throws {
         try await StoreFixture.with(files: ["a.txt": "same", "b.txt": "same"]) { fixture in
             try setDates(fixture.path("a.txt"), modified: timespec(tv_sec: 1_700_000_000, tv_nsec: 0), created: timespec(tv_sec: 1_600_000_000, tv_nsec: 0))
@@ -152,7 +152,7 @@ struct RenamePairingTests {
         }
     }
 
-    @Test("rename halves captured separately are a deletion, then a plain new file")
+    @Test("rename halves captured separately are a deletion, then a plain new file", .safety("M13"))
     func halvesInSeparateCaptures() async throws {
         try await StoreFixture.with(files: ["a.txt": "text"]) { fixture in
             let (folder, _) = try await fixture.store.watch(fixture.watched)
@@ -167,7 +167,7 @@ struct RenamePairingTests {
         }
     }
 
-    @Test("an editor save (temporary file renamed over the original) is a new version, not a rename")
+    @Test("an editor save (temporary file renamed over the original) is a new version, not a rename", .safety("M13"))
     func editorSave() async throws {
         try await StoreFixture.with(files: ["notes.md": "v1"]) { fixture in
             let (folder, baseline) = try await fixture.store.watch(fixture.watched)
@@ -184,7 +184,7 @@ struct RenamePairingTests {
         }
     }
 
-    @Test("two files swapping names are two new versions, not renames")
+    @Test("two files swapping names are two new versions, not renames", .safety("M13"))
     func swap() async throws {
         try await StoreFixture.with(files: ["a.txt": "A", "b.txt": "B"]) { fixture in
             let (folder, _) = try await fixture.store.watch(fixture.watched)
@@ -198,7 +198,7 @@ struct RenamePairingTests {
         }
     }
 
-    @Test("a deleted file with two new hard links is not guessed as a rename to either")
+    @Test("a deleted file with two new hard links is not guessed as a rename to either", .safety("M13"))
     func ambiguousHardLinks() async throws {
         try await StoreFixture.with(files: ["a.txt": "data"]) { fixture in
             let (folder, _) = try await fixture.store.watch(fixture.watched)
@@ -212,7 +212,7 @@ struct RenamePairingTests {
         }
     }
 
-    @Test("a file renamed to an ignored name is a deletion, not a rename")
+    @Test("a file renamed to an ignored name is a deletion, not a rename", .safety("M13", "R10"))
     func renamedToIgnored() async throws {
         try await StoreFixture.with(files: ["draft.txt": "x"]) { fixture in
             let (folder, _) = try await fixture.store.watch(fixture.watched)
@@ -225,7 +225,7 @@ struct RenamePairingTests {
 
     // MARK: Exact names
 
-    @Test("a case-only rename is recorded with the new spelling's exact bytes, even when asked with the old one")
+    @Test("a case-only rename is recorded with the new spelling's exact bytes, even when asked with the old one", .safety("M14"))
     func caseOnlyRename() async throws {
         try await StoreFixture.with(files: ["readme.md": "text"]) { fixture in
             let (folder, _) = try await fixture.store.watch(fixture.watched)
@@ -238,7 +238,7 @@ struct RenamePairingTests {
         }
     }
 
-    @Test("a path given in another Unicode form is recorded as the name is on disk")
+    @Test("a path given in another Unicode form is recorded as the name is on disk", .safety("M14"))
     func unicodeForm() async throws {
         let composed = "caf\u{E9}/men\u{FC}.txt", decomposed = "cafe\u{301}/menu\u{308}.txt"
         try await StoreFixture.with { fixture in

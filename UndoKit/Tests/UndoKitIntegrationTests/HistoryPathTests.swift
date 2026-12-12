@@ -89,19 +89,19 @@ private func checkKeysAgreeWithAPFS(caseSensitive: Bool) throws {
 
 @Suite("Path keys agree with case-insensitive APFS", .temporaryAPFSVolume, .timeLimit(.minutes(5)))
 struct PathKeyCaseInsensitiveAPFSTests {
-    @Test("two names get the same key exactly when the volume treats them as one")
+    @Test("two names get the same key exactly when the volume treats them as one", .safety("M33"))
     func keysAgree() throws { try checkKeysAgreeWithAPFS(caseSensitive: false) }
 }
 
 @Suite("Path keys agree with case-sensitive APFS", .temporaryAPFSVolume(caseSensitive: true), .timeLimit(.minutes(5)))
 struct PathKeyCaseSensitiveAPFSTests {
-    @Test("two names get the same key exactly when the volume treats them as one")
+    @Test("two names get the same key exactly when the volume treats them as one", .safety("M33"))
     func keysAgree() throws { try checkKeysAgreeWithAPFS(caseSensitive: true) }
 }
 
 @Suite("History with real copies", .temporaryAPFSVolume, .timeLimit(.minutes(5)))
 struct HistoryCopyTests {
-    @Test("a name's exact form survives history, the store and a restore")
+    @Test("a name's exact form survives history, the store and a restore", .safety("M33", "M42"))
     func exactNameSurvives() async throws {
         let volume = try TemporaryAPFSVolume.requireCurrent()
         let locations = try volume.makeEngineLocations()
@@ -126,7 +126,7 @@ struct HistoryCopyTests {
         #expect(try sha256(restored + "/" + composed) == sha256(watched + "/" + composed))
     }
 
-    @Test("a renamed folder's shared copies survive cleanup and restore identically",
+    @Test("a renamed folder's shared copies survive cleanup and restore identically", .safety("M32", "R2"),
           arguments: [(LicenseTier.pro, 31.0), (.free, 8.0)])
     func renamedFolderSurvivesCleanup(tier: LicenseTier, daysLater: Double) async throws {
         let volume = try TemporaryAPFSVolume.requireCurrent()

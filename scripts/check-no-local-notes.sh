@@ -10,6 +10,25 @@ cd "$(dirname "$0")/.."
 # match); PLAN and CLAUDE only as file names, since "QUERY PLAN" is ordinary SQL.
 pattern='(^|[^A-Za-z0-9_])(notes/|(SAFETY|SPEC|DEVELOPMENT)(\.md)?([^A-Za-z0-9_]|$)|(PLAN|CLAUDE)\.md)'
 
+# The tracked safety document (docs/safety.md, lowercase) and its rule and row IDs (R2, M23) are
+# not local documents and must pass; the local files must not. Checked on every run, so a change to
+# the pattern cannot quietly let either side through.
+self_test() {
+  local text
+  for text in "see notes/PLAN" "SAFETY.md" "the SAFETY rules" "SPEC" "DEVELOPMENT.md" "PLAN.md" "CLAUDE.md"; do
+    if ! printf '%s\n' "$text" | grep -qE "$pattern"; then
+      echo "error: self-test: '$text' should be rejected" >&2; exit 1
+    fi
+  done
+  for text in "docs/safety.md" ".safety(\"R2\", \"M23\")" "rule R7 and row M51" "safety rule 2" \
+              "DEVELOPMENT_TEAM" "EXPLAIN QUERY PLAN" "SPECIFIC"; do
+    if printf '%s\n' "$text" | grep -qE "$pattern"; then
+      echo "error: self-test: '$text' should pass" >&2; exit 1
+    fi
+  done
+}
+self_test
+
 # .gitignore must name the folder to ignore it; this script must name what it looks for.
 # --untracked adds untracked files that are not ignored (as `git ls-files --others --exclude-standard`).
 if git grep --untracked -nIE "$pattern" -- . ':!.gitignore' ':!scripts/check-no-local-notes.sh'; then

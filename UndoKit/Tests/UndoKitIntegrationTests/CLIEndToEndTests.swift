@@ -51,7 +51,7 @@ struct CLIEndToEndTests {
         return (code, output)
     }
 
-    @Test("watch, checkpoint, timeline, restore without and with --yes, undo, and refused targets, all through run() over XPC")
+    @Test("watch, checkpoint, timeline, restore without and with --yes, undo, and refused targets, all through run() over XPC", .safety("M01", "R3"))
     func endToEnd() async throws {
         let volume = try TemporaryAPFSVolume.requireCurrent()
         let locations = try volume.makeEngineLocations()
@@ -125,7 +125,7 @@ struct CLIEndToEndTests {
         await engine.stop()
     }
 
-    @Test("watch refuses a folder inside or containing a watched one, also through a symlink or another spelling")
+    @Test("watch refuses a folder inside or containing a watched one, also through a symlink or another spelling", .safety("M59"))
     func overlapRefused() async throws {
         let volume = try TemporaryAPFSVolume.requireCurrent()
         let locations = try volume.makeEngineLocations()

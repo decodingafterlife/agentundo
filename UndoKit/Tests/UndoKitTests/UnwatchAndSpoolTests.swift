@@ -138,7 +138,7 @@ struct UnwatchTests {
 
 @Suite("Missed-checkpoint spool ingest", .timeLimit(.minutes(5)))
 struct SpoolIngestTests {
-    @Test("a missed checkpoint labels the newest snapshot at or before its time, takes no snapshot, and skips duplicates and bad lines")
+    @Test("a missed checkpoint labels the newest snapshot at or before its time, takes no snapshot, and skips duplicates and bad lines", .safety("M55", "R6"))
     func ingest() async throws {
         let fixture = try await Fixture.make()
         defer { fixture.remove() }
@@ -247,7 +247,7 @@ struct SpoolIngestTests {
         #expect(labels.allSatisfy { $0.gapID == gap.id && $0.label == "Bash: rm x" })
     }
 
-    @Test("a file whose lines were recorded before the agent stopped is deleted, not recorded twice")
+    @Test("a file whose lines were recorded before the agent stopped is deleted, not recorded twice", .safety("M55"))
     func leftoverAlreadyIngested() async throws {
         let fixture = try await Fixture.make()
         defer { fixture.remove() }

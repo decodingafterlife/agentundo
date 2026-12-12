@@ -7,7 +7,7 @@ import UndoTestSupport
 
 @Suite("Agent killed with SIGKILL while watching", .exclusiveTestWork, .timeLimit(.minutes(5)))
 struct WatcherKillTests {
-    @Test("a killed agent leaves a crashed gap from its last heartbeat to the next start")
+    @Test("a killed agent leaves a crashed gap from its last heartbeat to the next start", .safety("M21"))
     func crashedGap() async throws {
         let fixture = try StartupVolumeFixture()
         defer { fixture.remove() }
@@ -23,7 +23,7 @@ struct WatcherKillTests {
         try await journal.close()
     }
 
-    @Test("changes seen but not recorded when the agent was killed are recorded once after restart")
+    @Test("changes seen but not recorded when the agent was killed are recorded once after restart", .safety("M17"))
     func killedBeforeCapture() async throws {
         let fixture = try StartupVolumeFixture()
         defer { fixture.remove() }

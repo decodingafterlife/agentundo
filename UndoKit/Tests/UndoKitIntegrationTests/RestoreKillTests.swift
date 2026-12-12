@@ -9,7 +9,7 @@ struct RestoreKillTests {
     /// The order of changes is: a.txt, b.txt (created), dir/c.txt, k (folder swapped for a file),
     /// then the deletions new.txt, newdir/x.txt, newdir. Step 4 stops right after the swap, with
     /// the old folder still under its temporary name.
-    @Test("an agent killed mid-restore never leaves missing a path that exists both before and at the target; the next start cleans up and the undo works",
+    @Test("an agent killed mid-restore never leaves missing a path that exists both before and at the target; the next start cleans up and the undo works", .safety("M49", "R3"),
           arguments: ["before-snapshot", "step-1", "step-4", "step-6", "before-record"])
     func killedMidRestore(_ stop: String) async throws {
         let volume = try TemporaryAPFSVolume.requireCurrent()

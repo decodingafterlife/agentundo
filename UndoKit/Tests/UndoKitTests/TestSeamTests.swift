@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import UndoTestSupport
 import UndoIPC
 @testable import UndoKit
 @testable import UndoTestSupport
@@ -303,7 +304,7 @@ struct DetachTests {
         #expect(text.contains("framework : 1"))
     }
 
-    @Test("a device that changes owner between attempts is never detached")
+    @Test("a device that changes owner between attempts is never detached", .safety("R8"))
     func deviceReassignedWhileOursIsAttached() throws {
         let fake = FakeDiskSystem()
         fake.busy = true
@@ -322,7 +323,7 @@ struct DetachTests {
         #expect(error.attempts.count == 1)
     }
 
-    @Test("when our image goes away and its device is reused, detach stops without touching the device")
+    @Test("when our image goes away and its device is reused, detach stops without touching the device", .safety("R8"))
     func imageGoneAndDeviceReused() throws {
         let fake = FakeDiskSystem()
         fake.busy = true

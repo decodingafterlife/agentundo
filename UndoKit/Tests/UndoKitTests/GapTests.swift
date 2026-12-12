@@ -21,7 +21,7 @@ struct GapTests {
         #expect(try await journal.gaps().isEmpty)
     }
 
-    @Test("after a clean stop, the gap runs from the stop to the next start")
+    @Test("after a clean stop, the gap runs from the stop to the next start", .safety("M21"))
     func cleanStop() async throws {
         let (journal, clock, directory) = try await makeJournal()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -39,7 +39,7 @@ struct GapTests {
         #expect(try await journal.beginRun()?.kind == .crashed)
     }
 
-    @Test("after a crash, the gap runs from the last heartbeat")
+    @Test("after a crash, the gap runs from the last heartbeat", .safety("M21"))
     func crash() async throws {
         let (journal, clock, directory) = try await makeJournal()
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -54,7 +54,7 @@ struct GapTests {
         #expect(try await journal.gaps() == [gap])
     }
 
-    @Test("a restore to a time in a gap warns, and names the state it restores: the last one before the gap")
+    @Test("a restore to a time in a gap warns, and names the state it restores: the last one before the gap", .safety("M22"))
     func restoreNotice() async throws {
         let (journal, clock, directory) = try await makeJournal()
         defer { try? FileManager.default.removeItem(at: directory) }

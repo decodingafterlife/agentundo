@@ -75,3 +75,7 @@
   latency is now 0.02 s.
 - Recording thousands of changed paths at once (an `npm install`) no longer takes minutes of CPU:
   checking for deletions sorted the folder's whole history once per path.
+- Safety rules and test matrix published in `docs/safety.md` with stable IDs; every rule and row
+  names the tests that cover it, a unit test fails if one has none (features not built yet are
+  marked deferred and fail a release), and new tests cover rule 1 (the engine never changes a
+  watched folder outside a restore), rule 7 (no network use) and two restore cases.

@@ -41,7 +41,7 @@ struct WatchBatchTests {
         #expect(batch.deadline() == at(10))
     }
 
-    @Test("one event with every flag is one path; flags never say what happened")
+    @Test("one event with every flag is one path; flags never say what happened", .safety("M11"))
     func coalescedFlags() throws {
         var batch = try batch()
         let all: FileEventFlags = [.itemCreated, .itemRemoved, .itemRenamed, .itemModified, .itemInodeMetaMod,
@@ -73,7 +73,7 @@ struct WatchBatchTests {
         #expect(batch.take().paths == ["dir", "moved/dir"])
     }
 
-    @Test("dropped events, wrapped IDs and a rescan of the folder itself ask for a full rescan",
+    @Test("dropped events, wrapped IDs and a rescan of the folder itself ask for a full rescan", .safety("M08"),
           arguments: [FileEventFlags.userDropped, .kernelDropped, .eventIDsWrapped])
     func fullRescanFlags(_ flag: FileEventFlags) throws {
         var batch = try batch()
@@ -84,7 +84,7 @@ struct WatchBatchTests {
         #expect(flush.fullRescan != nil && flush.paths.isEmpty && flush.eventID == 3)
     }
 
-    @Test("MustScanSubDirs on a subfolder captures that subtree only; on the folder itself, everything")
+    @Test("MustScanSubDirs on a subfolder captures that subtree only; on the folder itself, everything", .safety("M09"))
     func mustScanSubDirs() throws {
         var batch = try batch()
         batch.add([event("src", [.mustScanSubDirs], id: 1), event("README.md", id: 2)], at: at(0))
@@ -137,7 +137,7 @@ struct WatchBatchTests {
         #expect(sensitive.take().paths.count == 2)
     }
 
-    @Test("over 5,000 paths collapse to their top-level items; too many of those mean a full rescan")
+    @Test("over 5,000 paths collapse to their top-level items; too many of those mean a full rescan", .safety("M07"))
     func bursts() async throws {
         // About two seconds of CPU on a CI runner: off the cooperative pool and through the gate, so
         // timed tests in this process (XPC deadlines) are not measured beside it.

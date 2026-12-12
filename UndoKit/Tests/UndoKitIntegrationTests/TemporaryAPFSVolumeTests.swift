@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Testing
+import UndoTestSupport
 import UndoKit
 @testable import UndoTestSupport
 
@@ -36,7 +37,7 @@ private func makePrivateParent() throws -> URL {
 
 @Suite("Temporary APFS volume", .temporaryAPFSVolume, .timeLimit(.minutes(5)))
 struct TemporaryAPFSVolumeTests {
-    @Test("the volume is a writable APFS volume separate from the temp directory")
+    @Test("the volume is a writable APFS volume separate from the temp directory", .safety("R8"))
     func isSeparateAPFSVolume() throws {
         let volume = try TemporaryAPFSVolume.requireCurrent()
         #expect(volume.fileSystemType == "apfs")
@@ -94,7 +95,7 @@ struct TemporaryAPFSVolumeTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == ["marker"])
     }
 
-    @Test("a live image from another suite in this process survives cleanup")
+    @Test("a live image from another suite in this process survives cleanup", .safety("R8"))
     func liveImageSurvivesCleanup() async throws {
         let volume = try TemporaryAPFSVolume.requireCurrent()
         let report = await StaleImageCleanup.run()
@@ -107,7 +108,7 @@ struct TemporaryAPFSVolumeTests {
 
 @Suite("Temporary APFS volume lifecycle", .timeLimit(.minutes(5)))
 struct TemporaryAPFSVolumeLifecycleTests {
-    @Test("destroy detaches the image and deletes its folder")
+    @Test("destroy detaches the image and deletes its folder", .safety("R8"))
     func destroyRemovesEverything() async throws {
         let volume = try await TemporaryAPFSVolume.create(sizeMegabytes: 50)
         #expect(try await volume.isAttached())
@@ -128,7 +129,7 @@ struct TemporaryAPFSVolumeLifecycleTests {
         #expect(!FileManager.default.fileExists(atPath: volume.folder.path))
     }
 
-    @Test("an image whose owner process died is detached and removed; a live owner's is kept")
+    @Test("an image whose owner process died is detached and removed; a live owner's is kept", .safety("R8"))
     func deadOwnersImageIsCleanedUp() async throws {
         let parent = try makePrivateParent()
         defer { try? FileManager.default.removeItem(at: parent) }
@@ -146,7 +147,7 @@ struct TemporaryAPFSVolumeLifecycleTests {
         try await stale.destroy()
     }
 
-    @Test("a leftover folder of a dead process is removed only if it holds nothing but our files")
+    @Test("a leftover folder of a dead process is removed only if it holds nothing but our files", .safety("R8"))
     func leftoverFolders() async throws {
         let parent = try makePrivateParent()
         defer { try? FileManager.default.removeItem(at: parent) }

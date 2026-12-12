@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Testing
+import UndoTestSupport
 import UndoIPC
 
 /// A fresh temporary spool directory per test (rule 8: never a real user folder).
@@ -47,7 +48,7 @@ struct MissedCheckpointSpoolTests {
         #expect(decoded == record)
     }
 
-    @Test("long and multibyte fields are truncated to fit 512 bytes and stay valid")
+    @Test("long and multibyte fields are truncated to fit 512 bytes and stay valid", .safety("M53"))
     func longFieldsAreTruncated() throws {
         let label = "before: " + String(repeating: "rm -rf 📁/ünïcödé ", count: 200)
         let session = String(repeating: "s", count: 1_000)
@@ -60,7 +61,7 @@ struct MissedCheckpointSpoolTests {
         #expect(decoded.time == time)
     }
 
-    @Test("cwd: kept when absolute; with a long label the label is shortened first; a cwd too long to fit is dropped, never cut")
+    @Test("cwd: kept when absolute; with a long label the label is shortened first; a cwd too long to fit is dropped, never cut", .safety("M53"))
     func workingDirectory() throws {
         func roundTrip(_ record: MissedCheckpoint) throws -> MissedCheckpoint {
             let data = MissedCheckpointSpool.encode(record)
@@ -85,7 +86,7 @@ struct MissedCheckpointSpoolTests {
         #expect(both.cwd == nil && longLabel.hasPrefix(both.label) && both.label.utf8.count > 300)
     }
 
-    @Test("label newlines and quotes cannot break the line format")
+    @Test("label newlines and quotes cannot break the line format", .safety("M53"))
     func controlCharactersAreEscaped() throws {
         let record = MissedCheckpoint(sessionID: "s\n1", time: time, label: "a\"b\nc\u{0}d")
         let data = MissedCheckpointSpool.encode(record)
@@ -104,7 +105,7 @@ struct MissedCheckpointSpoolTests {
         #expect(try lines(of: dir.spoolFile).count == 1)
     }
 
-    @Test("concurrent hooks never interleave records")
+    @Test("concurrent hooks never interleave records", .safety("M52"))
     func concurrentAppendsDoNotInterleave() throws {
         let dir = try TempDir()
         let url = dir.url
@@ -132,7 +133,7 @@ struct MissedCheckpointSpoolTests {
         #expect(seen.count == writers * recordsPerWriter)
     }
 
-    @Test("a full spool is left untouched")
+    @Test("a full spool is left untouched", .safety("M56"))
     func fullSpoolIsNotAppended() throws {
         let dir = try TempDir()
         try FileManager.default.createDirectory(at: dir.url, withIntermediateDirectories: true)
@@ -144,7 +145,7 @@ struct MissedCheckpointSpoolTests {
         #expect(try Data(contentsOf: dir.spoolFile).count == MissedCheckpointSpool.maxFileBytes)
     }
 
-    @Test("a symlink planted at the spool path is not followed")
+    @Test("a symlink planted at the spool path is not followed", .safety("M54"))
     func symlinkIsNotFollowed() throws {
         let dir = try TempDir()
         try FileManager.default.createDirectory(at: dir.url, withIntermediateDirectories: true)
@@ -157,7 +158,7 @@ struct MissedCheckpointSpoolTests {
         #expect(try Data(contentsOf: target).isEmpty)
     }
 
-    @Test("append is fast enough for the hook's 50 ms spool budget")
+    @Test("append is fast enough for the hook's 50 ms spool budget", .safety("R4"))
     func appendIsFast() throws {
         let dir = try TempDir()
         let clock = ContinuousClock()

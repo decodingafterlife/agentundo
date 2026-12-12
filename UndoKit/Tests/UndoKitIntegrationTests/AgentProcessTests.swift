@@ -73,7 +73,7 @@ private final class EngineProcess: @unchecked Sendable {
 
 @Suite("Agent process", .exclusiveTestWork, .timeLimit(.minutes(5)))
 struct AgentProcessTests {
-    @Test("SIGTERM records pending changes and a clean stop well within launchd's limit; the next start records a 'stopped' gap")
+    @Test("SIGTERM records pending changes and a clean stop well within launchd's limit; the next start records a 'stopped' gap", .safety("M21"))
     func sigterm() async throws {
         let fixture = try StartupVolumeFixture()
         defer { fixture.remove() }
@@ -194,7 +194,7 @@ struct AgentProcessTests {
         Issue.record("the engine never came to rest")
     }
 
-    @Test("the agent's process-wide policy never downloads iCloud placeholders")
+    @Test("the agent's process-wide policy never downloads iCloud placeholders", .safety("M58"))
     func ioPolicy() async throws {
         let fixture = try StartupVolumeFixture()
         defer { fixture.remove() }

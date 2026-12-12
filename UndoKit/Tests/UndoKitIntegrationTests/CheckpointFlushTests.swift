@@ -189,7 +189,7 @@ struct CheckpointTimingTests {
         #expect(approximate <= 10, "\(approximate) of 200 approximate")
     }
 
-    @Test("a marker that never arrives: the hook's checkpoint returns within 150 ms, marked approximate")
+    @Test("a marker that never arrives: the hook's checkpoint returns within 150 ms, marked approximate", .safety("R4"))
     func budget() async throws {
         let fixture = try StartupVolumeFixture()
         defer { fixture.remove() }

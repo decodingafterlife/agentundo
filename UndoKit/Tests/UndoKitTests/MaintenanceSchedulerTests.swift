@@ -98,7 +98,7 @@ struct MaintenanceSchedulerTests {
         #expect(setup.work.calls == ["cleanup free"])
     }
 
-    @Test("cleanup gets the license status: no key is Free, an unverifiable key keeps the Pro window")
+    @Test("cleanup gets the license status: no key is Free, an unverifiable key keeps the Pro window", .safety("M24"))
     func licenseTiers() async throws {
         #expect(LicenseStatus.noKey.retentionTier == .free)
         #expect(LicenseStatus.unverified.retentionTier == .pro)
@@ -136,7 +136,7 @@ struct MaintenanceSchedulerTests {
         #expect(setup.work.calls.contains("integrity"))
     }
 
-    @Test("a failed integrity check stops the tick: no cleanup, no backup; the recovered history is checked at the next tick")
+    @Test("a failed integrity check stops the tick: no cleanup, no backup; the recovered history is checked at the next tick", .safety("M30"))
     func failedIntegrity() async throws {
         let setup = try Setup()
         defer { setup.remove() }
@@ -153,7 +153,7 @@ struct MaintenanceSchedulerTests {
         #expect(setup.work.calls == ["integrity", "cleanup free", "backup"])
     }
 
-    @Test("under 2 GB free: the disk_low alert at every tick, even when cleanup frees nothing; an early cleanup at most hourly")
+    @Test("under 2 GB free: the disk_low alert at every tick, even when cleanup frees nothing; an early cleanup at most hourly", .safety("M29", "R6"))
     func lowSpace() async throws {
         let setup = try Setup()
         defer { setup.remove() }

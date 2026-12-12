@@ -1,0 +1,143 @@
+# Safety rules
+
+These rules come before every feature. Every rule (`R1`, `R2`, ...) and every row of the test
+matrix (`M01`, `M02`, ...) has a stable ID: IDs are never renumbered or reused, and a row that is
+dropped keeps its ID retired. Each one is covered by at least one automated test
+that names it with the `safety` trait, for example
+`@Test("Rule 2: latest copy never pruned", .safety("R2", "M23"))`. The "Safety coverage" unit test
+fails if any rule or row has no test and no deferred marker, or if a test names an ID this document
+does not have. A rule or row whose feature is not built yet is listed under "Deferred coverage" with
+that feature; the check prints these, and a release build fails while any remain.
+
+## Rules
+
+- **R1.** **Never delete or modify a file in a watched folder except during a restore the user confirmed.**
+  Watching, copying and cleanup only read watched folders and write inside the store.
+- **R2.** **Always hold a copy of the latest version of every watched file that exists.**
+  Cleanup may remove old copies, never the newest copy of an existing file, and never a copy that
+  any remaining entry still refers to (renamed folders share copies).
+- **R3.** **Every restore is undoable.** Before a file is replaced, its current version is copied and
+  recorded as a snapshot labelled "before restore".
+- **R4.** **The hook never blocks or slows the agent.** `agentundo hook claude-code` always exits 0,
+  prints nothing to stdout, and finishes within 200 ms. If the agent does not answer within
+  150 ms, the hook records a missed checkpoint (session id, time, label only) in the local spool
+  file instead, so the gap is visible later.
+- **R5.** **Copies keep metadata.** Permissions, ACLs, extended attributes, symlinks (as links, not
+  followed), the modification date (`mtime`, restored with `utimensat`) and the creation date
+  (`btime`, restored with `setattrlist` `ATTR_CMN_CRTIME`) are preserved. The inode change time
+  (`ctime`) is used only for change detection and cannot be restored. Anything that cannot be
+  preserved is flagged in the timeline.
+- **R6.** **Fail loudly.** If watching stops, events are dropped without a rescan, the disk has under 2 GB
+  free, a Claude Code session ran with no hook events, or checkpoints were missed while the agent
+  was not running, the menu-bar icon turns amber with the reason. The CLI `doctor` command reports the same checks.
+- **R7.** **No file names, paths, contents or commands leave the Mac.** Network use is limited to update
+  checks and license activation/validation.
+- **R8.** **Tests never touch real user folders.** They run in temporary directories and on a temporary
+  APFS disk image that is detached and deleted afterwards. Cleanup of images left by crashed test
+  runs only touches `<temp>/agentundo-tests-<pid>-<uuid>` images whose process is no longer running,
+  never an image in use.
+- **R9.** **No feedback loop with the store.** The agent refuses to watch a folder that contains the store
+  or lies inside it, and always ignores the store path, whatever the ignore rules say.
+- **R10.** **Ignore rules only narrow what is copied.** Changing the rules never records a deletion: a path
+  that becomes ignored keeps its history. A restore never deletes, replaces or creates a path the
+  folder's current ignore rules match; it only touches paths the history covers that are not
+  ignored. Tests: `rule10_ruleChangesNeverRecordDeletions` (adding a rule records nothing, a full
+  rescan records no deletion for ignored files, removing a rule copies only the newly included
+  paths) and `ignoredNeverOpened` (an ignored folder is never opened); the restore half gets its
+  `rule10_` test with the restore executor.
+
+## Test matrix
+
+| ID | Case | Expected |
+| --- | --- | --- |
+| M01 | Edit a file, restore to before the edit | Byte-identical to the original (SHA-256) |
+| M02 | Delete a file, restore | File back with original permissions and dates |
+| M03 | `rm -rf` a folder with 1,000 files, restore | All files back, identical hashes |
+| M04 | Rename a file, restore to before | Old name back, new name kept as a separate file |
+| M05 | Replace a file with a symlink | Restore brings back the file, not the link target |
+| M06 | Binary file (100 MB) edited | Copy uses near-zero extra space until it diverges |
+| M07 | Event burst (10,000 changes in 5 s) | No missed files; settles and copies once |
+| M08 | Dropped events flag (`UserDropped`, `KernelDropped`, `EventIdsWrapped`) | Folder rescanned, nothing missed; renames found by the rescan are paired |
+| M09 | `MustScanSubDirs` on a subfolder | That subtree captured; nothing else |
+| M10 | One edit on a live FSEvents stream (rule 9) | Exactly one snapshot; the events of our own clones record nothing more over the next 5 s; no rescan, bounded captures |
+| M11 | Coalesced or reordered events (create + rename + edit + delete in one event per path) | History equals the disk afterwards; renames paired by inode |
+| M12 | Rename (file, folder of 200 files, rename plus edit) | Deletion with `moved_to`, new entry with `moved_from` and its own new clone |
+| M13 | Look-alikes that are not renames: identical twin files (one renamed, one deleted), halves in different captures, swaps, editor saves, several new hard links, rename to an ignored name | Never paired wrongly; twin pairing follows the inode |
+| M14 | Case-only rename, or an event path in another Unicode form | Recorded with the exact on-disk bytes, one path, no deletion |
+| M15 | Changes made while the agent was stopped (volume with FSEvents history) | Replayed from the saved event ID and recorded once, trigger `rescan`; no full rescan |
+| M16 | Changes made while stopped, and the saved event history cannot be used (disk image without a volume UUID, changed UUID, saved ID newer than current) | Full rescan at start finds every change |
+| M17 | Agent killed with SIGKILL after events arrived, before they were recorded | After restart: crashed gap, no pending row, every change recorded once, history equals the disk |
+| M18 | Capture fails (clone error) | Paths kept; retried until it succeeds; folder shown as failing meanwhile |
+| M19 | Watched folder moved away, then back | `folder_missing` alert, no deletions recorded, history kept; rescanned when the same folder is back |
+| M20 | Another folder appears at the watched path | `folder_replaced` alert; nothing of it recorded |
+| M21 | Agent stops cleanly, or is killed | Next start records a `stopped` gap from the stop, or a `crashed` gap from the last heartbeat |
+| M22 | Restore to a time inside a gap | Warning: AgentUndo was not running from X to Y; restores the last state recorded before the gap |
+| M23 | Cleanup after 31 days (simulated clock) | Old copies gone, latest copy of every file kept |
+| M24 | Cleanup with no license key / with a key that cannot be verified | 7-day window / 30-day window |
+| M25 | A copy a previewed restore needs is pruned before confirmation | Restore refuses ("plan changed, review again"); nothing on disk or in the history changes |
+| M26 | Restore and cleanup started together | Run one after the other; both succeed; every remaining copy present |
+| M27 | Store copy missing, of another kind or size, or in an unreadable store folder | Missing and damaged flagged `missing_copy` with an alert; unreadable ones left unjudged |
+| M28 | Agent killed after prune, before copies are deleted | Next start deletes them; no pending rows; every referenced copy present |
+| M29 | Under 2 GB free on the store's volume | `disk_low` alert at every check, even when cleanup frees nothing; early cleanup at most hourly |
+| M30 | Integrity check fails | No cleanup, no backup of the damaged history; recovery; the recovered history is checked next |
+| M31 | File unchanged for 60 days, deleted yesterday, cleanup runs (free and Pro) | Still restorable to before the deletion |
+| M32 | Folder renamed, then 31 days (Pro) or 8 days (free) pass, cleanup runs | Copies shared with the new path kept; the new path restores with identical hashes |
+| M33 | Names differing only in case or Unicode normalization | Treated as one path exactly when the volume does (case-insensitive and case-sensitive APFS); the stored name keeps its exact bytes through store and restore |
+| M34 | Restore when the file changed since | Current version copied first; restore undoable |
+| M35 | Restore an edited file (mode, flags, ns dates, xattrs, ACL) | All back; undo restores the edited version |
+| M36 | Folder restore with creates, replaces and deletes | Deletions need their own confirmation; deleted items saved first; undo brings them back |
+| M37 | Dry run, with and without pending watcher changes | Nothing changes on disk (ctime included); no `pending_restores`, `before_restore` or `restore` records |
+| M38 | Folder changed after the preview | Restore refused (plan hash), nothing written, the new file kept |
+| M39 | File changed between the "before restore" copy and its replacement | Skipped and reported; newer version kept |
+| M40 | Restore with ignored paths now (also in a folder created after the time) (`rule10_restoreNeverTouchesIgnoredPaths`) | Ignored paths untouched; their folder kept and reported |
+| M41 | Folder replaced by a symlink to outside; symlink items | Nothing written outside; links restored as links |
+| M42 | Names in another Unicode form or case now | Restored with the exact bytes they had |
+| M43 | `uchg` file or folder; read-only file; read-only folder | Skipped unless unlocking confirmed (then flags put back); read-only file replaced; read-only folder reported |
+| M44 | Current file with a "deny delete" ACL (replaced, or created after the time) | Skipped like `uchg`; with unlocking, ACL cleared after the capture; undo brings the file and its ACL back |
+| M45 | `schg`/`sappnd` item, item or folder of another owner (planner, injected metadata) | Reported as "cannot", never replaced or deleted; a folder holding one is kept |
+| M46 | Copy missing, dataless or unreadable at the time | Reported; current file untouched |
+| M47 | Folder to file, file to folder, file to symlink | Replaced by a swap; undo works |
+| M48 | A restore step fails | Partial report, `restore_incomplete` alert, undo works |
+| M49 | Agent killed mid-restore (after saving, after k changes, before recording) | No path present both before and at the target ever missing; next start removes temporary items, raises `restore_interrupted`, nothing pending; undo restores the state before |
+| M50 | Restore under a running watcher | No `.agentundo-restore-` path ever recorded; nothing more recorded over 5 s |
+| M51 | Hook with agent not running | Exits 0 in under 200 ms, prints nothing, appends one missed-checkpoint line |
+| M52 | Several hooks write missed checkpoints at once | Every record present and intact, one per line, none interleaved (records near the 512-byte limit) |
+| M53 | Missed-checkpoint label or session id too long, or containing newlines | Record still one valid JSON line of at most 512 bytes |
+| M54 | Symlink planted at the spool path | Not followed; nothing written through it |
+| M55 | Agent starts with a missed-checkpoint spool | Each line recorded once, alert raised, spool deleted after commit |
+| M56 | Missed-checkpoint spool over 1 MB, or unwritable | Hook still exits 0 in under 200 ms; spool-full alert |
+| M57 | Hook with malformed JSON | Exits 0, logs the error |
+| M58 | iCloud dataless file (`SF_DATALESS`) in a watched folder | Not downloaded, not copied; flagged in the timeline |
+| M59 | Watch a folder that contains the store, or one inside it (also through a symlink) | Refused with a clear error; nothing copied |
+| M60 | Store copies that are `uchg`, have a "deny delete" ACL, or sit in a read-only folder | Cleanup and the startup check delete them; a folder copy that stays keeps its mode, flags and ACL |
+| M61 | A stored symlink (locked) points at a `uchg` file in the watched folder; cleanup and the startup check run | The symlink copy is deleted; the real file's flags, mode, ACL, contents and change time are unchanged |
+| M62 | The store | Named `.noindex` (Spotlight skips it) and carries a sticky Time Machine exclusion |
+| M63 | Ignored folder that cannot be read (mode 000) | Never opened; nothing under it copied or reported |
+| M64 | A rule is added for files that have history, then a full rescan | No deletion recorded; their history stays |
+| M65 | A rule is removed | Newly included paths copied in one baseline snapshot; nothing else recorded, no deletions |
+| M66 | Restore a folder that has ignored paths (present now, or with history from before the rule) | Ignored paths are not deleted, replaced or created |
+| M67 | Unreadable file or folder in a watched folder | Recorded as `unreadable` with no copy; the rest is copied |
+| M68 | FIFO, or another volume mounted inside the folder | Skipped and reported; nothing below the mount is read |
+| M69 | Agent killed with SIGKILL while copying, or after publishing and before recording | After restart: no `.partial` folder, no pending row, no row pointing at a missing copy; the baseline can be taken again |
+| M70 | Watch a folder on another volume than the store | Refused with a clear error; nothing copied |
+| M71 | Clone fails with `EXDEV` or `ENOTSUP` | Reported as an error; no full copy is made |
+| M72 | Restore a file | `mtime` and `btime` match the original; `ctime` not compared |
+| M73 | Agent dies after each step of writing a snapshot (pending row, copies, rename, record) | Startup leaves no row pointing at a missing or `.partial` copy; leftovers of the unrecorded snapshot removed; recorded snapshot complete |
+| M74 | Agent dies after each step of cleanup (rows removed and copies queued, files deleted) | Startup finishes the deletion; copies an entry still refers to (renamed paths) are kept |
+| M75 | Unknown folder planted in the store | Kept on every start, reported with its size in an alert |
+| M76 | Recorded snapshot's directory missing | Entries flagged `missing_copy`, kept; alert |
+| M77 | History migrated by a newer version | Refused before any write: file, content and store unchanged |
+| M78 | Garbage written into the middle of the history (disk image) | Damage reported, newest good backup restored, damaged file kept, store unchanged byte for byte, snapshots unknown to the backup kept and reported |
+
+## Deferred coverage
+
+Rules and rows below wait for a feature that is not built yet. Tests already written for part of
+them still name the ID.
+
+- R4: the `agentundo hook claude-code` command (exit 0, no stdout, 200 ms with the agent stopped)
+- R6: the menu-bar app's amber status and the check for a Claude Code session without hook events
+- M03: the end-to-end `rm -rf` scenario on the real engine
+- M07: the end-to-end churn scenario (thousands of changes on the real engine)
+- M51: the `agentundo hook claude-code` command with the agent not running
+- M56: the `agentundo hook claude-code` command and its spool-full alert
+- M57: the `agentundo hook claude-code` command

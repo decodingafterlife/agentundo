@@ -54,7 +54,7 @@ final class EngineListener: NSObject, NSXPCListenerDelegate, @unchecked Sendable
 
 @Suite("Agent engine", .temporaryAPFSVolume(sizeMegabytes: 300), .timeLimit(.minutes(5)))
 struct AgentEngineTests {
-    @Test("the clone events of a 10,000-file baseline, arriving in batches below the collapse threshold, are recorded in seconds")
+    @Test("the clone events of a 10,000-file baseline, arriving in batches below the collapse threshold, are recorded in seconds", .safety("M10"))
     func cloneEventsInBatches() async throws {
         // As on a slow CI runner: our own clones produce an event per watched file, delivered in
         // several batches of 2,500. Checking for deletions once sorted the history per path: about
@@ -85,7 +85,7 @@ struct AgentEngineTests {
         #expect(elapsed < .seconds(15) * timingSlack, "\(elapsed)")
     }
 
-    @Test("startup ingests the spool and records the gap; watch, checkpoint and restore go through XPC; a clean stop leaves a 'stopped' gap")
+    @Test("startup ingests the spool and records the gap; watch, checkpoint and restore go through XPC; a clean stop leaves a 'stopped' gap", .safety("M55", "M21"))
     func lifecycleOverXPC() async throws {
         let volume = try TemporaryAPFSVolume.requireCurrent()
         let locations = try volume.makeEngineLocations()
@@ -181,7 +181,7 @@ struct AgentEngineTests {
         await engine.stop()
     }
 
-    @Test("one folder missing and one unreadable never stop the others; nothing unreadable is taken for deleted")
+    @Test("one folder missing and one unreadable never stop the others; nothing unreadable is taken for deleted", .safety("R6", "M67"))
     func folderFailuresAreIsolated() async throws {
         let volume = try TemporaryAPFSVolume.requireCurrent()
         let locations = try volume.makeEngineLocations()
@@ -278,7 +278,7 @@ struct AgentEngineTests {
         await engine.stop()
     }
 
-    @Test("a database from a newer AgentUndo stops the engine without retrying; another error is retried until it clears")
+    @Test("a database from a newer AgentUndo stops the engine without retrying; another error is retried until it clears", .safety("M77"))
     func degradedStarts() async throws {
         let volume = try TemporaryAPFSVolume.requireCurrent()
         let newer = try volume.makeEngineLocations()
@@ -312,7 +312,7 @@ struct AgentEngineTests {
         await retried.stop()
     }
 
-    @Test("corruption reported while running: watching stops, the history is restored from the backup, and watching resumes")
+    @Test("corruption reported while running: watching stops, the history is restored from the backup, and watching resumes", .safety("M78"))
     func corruptionWhileRunning() async throws {
         let volume = try TemporaryAPFSVolume.requireCurrent()
         let locations = try volume.makeEngineLocations()

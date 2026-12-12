@@ -81,7 +81,7 @@ private func file(_ path: String) -> EntryDraft {
 
 @Suite("Opening the history: newer versions, other files, backups and recovery", .timeLimit(.minutes(5)))
 struct HistoryStartupTests {
-    @Test("a database migrated by a newer build is refused before anything is written")
+    @Test("a database migrated by a newer build is refused before anything is written", .safety("M77"))
     func newerVersionRefused() async throws {
         let temp = try TemporaryLocations()
         let clock = TestWallClock()
@@ -208,7 +208,7 @@ struct HistoryStartupTests {
         try await journal.close()
     }
 
-    @Test("a database that is not a database is replaced by the newest good backup and kept aside")
+    @Test("a database that is not a database is replaced by the newest good backup and kept aside", .safety("M78"))
     func headerDamageRecoversFromBackup() async throws {
         let temp = try TemporaryLocations()
         let clock = TestWallClock()
