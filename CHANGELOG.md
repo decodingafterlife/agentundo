@@ -84,3 +84,6 @@
   shown at its last version before it and listed, and the checkpoint is marked approximate. The
   Claude Code hook now waits up to 2 s for a complete checkpoint (usually about 20 ms). A stop,
   sleep or restore likewise waits until every change made before it is recorded.
+- End-to-end safety scenarios on a disk image through the real engine: an agent's `rm -rf` through
+  the CLI, git checkout and reset, an npm-style install, editor saves, a mass rename, and restore
+  followed by undo; each ends with a restore compared byte for byte. Larger sizes run nightly.

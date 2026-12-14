@@ -8,7 +8,7 @@ import UndoIPC
 import UndoTestSupport
 
 /// Captures what a command writes; never a terminal.
-private final class CapturedOutput: Sendable {
+final class CapturedOutput: Sendable {
     private let state = OSAllocatedUnfairLock(initialState: (out: "", err: ""))
 
     var out: String { state.withLock { $0.out } }
