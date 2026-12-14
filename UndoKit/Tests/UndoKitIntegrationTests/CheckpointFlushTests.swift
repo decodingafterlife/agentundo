@@ -150,19 +150,31 @@ struct CheckpointTimingTests {
         var approximate = 0
         for round in 0..<200 {
             var start = ContinuousClock.now
-            try await watcher.flush(folder: folder.id, wait: .milliseconds(100))
+            try await watcher.flush(folder: folder.id, markerWait: .milliseconds(100))
             quiet.append(milliseconds(ContinuousClock.now - start))
 
             try fixture.write("f\(round).txt", "round \(round)")
             start = ContinuousClock.now
-            let complete = try await watcher.flush(folder: folder.id, wait: .milliseconds(100))
+            let complete = try await watcher.flush(folder: folder.id, markerWait: .milliseconds(150))
             let flushed = ContinuousClock.now
-            let checkpoint = try await store.checkpoint(folder: folder.id, label: "round \(round)", sessionID: "measure",
-                                                        agent: "claude-code", approximate: !complete)
-            let end = ContinuousClock.now
+            _ = try await store.recordCheckpoint(folder: folder.id, label: nil, sessionID: "measure", agent: "claude-code",
+                                                 approximate: !complete)
+            records.append(milliseconds(ContinuousClock.now - flushed))
             flushes.append(milliseconds(flushed - start))
-            records.append(milliseconds(end - flushed))
-            totals.append(milliseconds(end - start))
+
+            // The hook's checkpoint as the agent records it: marker, capture, review, recording.
+            try fixture.write("g\(round).txt", "round \(round)")
+            start = ContinuousClock.now
+            let checkpoint = try await watcher.checkpoint(folder: folder.id, label: "round \(round)", sessionID: "measure",
+                                                          agent: "claude-code", markerWait: HookTiming.markerWait,
+                                                          deadline: HookTiming.checkpointDeadline)
+            totals.append(milliseconds(ContinuousClock.now - start))
+            if !checkpoint.approximate {
+                let history = try await journal.history(of: "g\(round).txt")
+                #expect(history.count == 1 && history[0].snapshotID < checkpoint.id, "round \(round)")
+            } else {
+                approximate += 1
+            }
             if complete {
                 let history = try await journal.history(of: "f\(round).txt")
                 #expect(history.count == 1 && history[0].snapshotID <= checkpoint.id, "round \(round)")
@@ -182,14 +194,15 @@ struct CheckpointTimingTests {
               marker only (nothing changed): \(summary(quiet))
               marker + capture of the write: \(summary(flushes))
               recording the checkpoint:      \(summary(records))
-              total after the write:         \(summary(totals))
+              hook checkpoint after a write: \(summary(totals))
             """)
-        // The guarantee is the bound and the marking, not the count: with every core busy (measured)
-        // 4 of 200 waited past 100 ms. More than 5% would mean the marker itself got slow.
-        #expect(approximate <= 10, "\(approximate) of 200 approximate")
+        // The guarantee is the bound and the marking, not the count: more than 5% approximate would
+        // mean the marker itself got slow.
+        #expect(approximate <= 20, "\(approximate) of 400 approximate")
     }
 
-    @Test("a marker that never arrives: the hook's checkpoint returns within 150 ms, marked approximate", .safety("R4"))
+    @Test("a marker that never arrives: the hook's checkpoint returns once the 150 ms marker wait passes, marked approximate",
+          .safety("R4"))
     func budget() async throws {
         let fixture = try StartupVolumeFixture()
         defer { fixture.remove() }
@@ -211,6 +224,7 @@ struct CheckpointTimingTests {
         }
         await engine.stop()
         print("withheld marker, hook checkpoints: \(times.map { String(format: "%.1f", milliseconds($0)) }.joined(separator: " ")) ms")
-        #expect(times.allSatisfy { $0 >= .milliseconds(100) && $0 < .milliseconds(150) * timingSlack }, "\(times)")
+        #expect(times.allSatisfy { $0 >= HookTiming.markerWait && $0 < (HookTiming.markerWait + .milliseconds(50)) * timingSlack },
+                "\(times)")
     }
 }

@@ -18,10 +18,13 @@ that feature; the check prints these, and a release build fails while any remain
   any remaining entry still refers to (renamed folders share copies).
 - **R3.** **Every restore is undoable.** Before a file is replaced, its current version is copied and
   recorded as a snapshot labelled "before restore".
-- **R4.** **The hook never blocks or slows the agent.** `agentundo hook claude-code` always exits 0,
-  prints nothing to stdout, and finishes within 200 ms. If the agent does not answer within
-  150 ms, the hook records a missed checkpoint (session id, time, label only) in the local spool
-  file instead, so the gap is visible later.
+- **R4.** **The hook never blocks the agent indefinitely.** `agentundo hook claude-code` always
+  exits 0 and prints nothing to stdout. It waits for a complete checkpoint (every change made
+  before it recorded) for at most 2 s: usually tens of milliseconds. The agent waits at most
+  150 ms for the checkpoint's marker and 2 s in all; past either, it records the checkpoint at
+  once, marked approximate. If the agent has not answered within 2.25 s, the hook records a missed
+  checkpoint (session id, time, label only) in the local spool file instead, so the gap is visible
+  later; the hook never runs longer than 2.3 s.
 - **R5.** **Copies keep metadata.** Permissions, ACLs, extended attributes, symlinks (as links, not
   followed), the modification date (`mtime`, restored with `utimensat`) and the creation date
   (`btime`, restored with `setattrlist` `ATTR_CMN_CRTIME`) are preserved. The inode change time
@@ -100,12 +103,12 @@ that feature; the check prints these, and a release build fails while any remain
 | M48 | A restore step fails | Partial report, `restore_incomplete` alert, undo works |
 | M49 | Agent killed mid-restore (after saving, after k changes, before recording) | No path present both before and at the target ever missing; next start removes temporary items, raises `restore_interrupted`, nothing pending; undo restores the state before |
 | M50 | Restore under a running watcher | No `.agentundo-restore-` path ever recorded; nothing more recorded over 5 s |
-| M51 | Hook with agent not running | Exits 0 in under 200 ms, prints nothing, appends one missed-checkpoint line |
+| M51 | Hook with agent not running | Exits 0 within 2.3 s, prints nothing, appends one missed-checkpoint line |
 | M52 | Several hooks write missed checkpoints at once | Every record present and intact, one per line, none interleaved (records near the 512-byte limit) |
 | M53 | Missed-checkpoint label or session id too long, or containing newlines | Record still one valid JSON line of at most 512 bytes |
 | M54 | Symlink planted at the spool path | Not followed; nothing written through it |
 | M55 | Agent starts with a missed-checkpoint spool | Each line recorded once, alert raised, spool deleted after commit |
-| M56 | Missed-checkpoint spool over 1 MB, or unwritable | Hook still exits 0 in under 200 ms; spool-full alert |
+| M56 | Missed-checkpoint spool over 1 MB, or unwritable | Hook still exits 0 within 2.3 s; spool-full alert |
 | M57 | Hook with malformed JSON | Exits 0, logs the error |
 | M58 | iCloud dataless file (`SF_DATALESS`) in a watched folder | Not downloaded, not copied; flagged in the timeline |
 | M59 | Watch a folder that contains the store, or one inside it (also through a symlink) | Refused with a clear error; nothing copied |
@@ -128,13 +131,15 @@ that feature; the check prints these, and a release build fails while any remain
 | M76 | Recorded snapshot's directory missing | Entries flagged `missing_copy`, kept; alert |
 | M77 | History migrated by a newer version | Refused before any write: file, content and store unchanged |
 | M78 | Garbage written into the middle of the history (disk image) | Damage reported, newest good backup restored, damaged file kept, store unchanged byte for byte, snapshots unknown to the backup kept and reported |
+| M79 | A checkpoint while a capture is running and more changes wait (also two checkpoints at once, and a capture that outlasts the deadline) | The checkpoint includes every change whose event precedes its marker, even while a capture is running; past its deadline it is recorded as approximate, never as complete |
+| M80 | A path changes after a checkpoint's marker before it is copied (also: the checkpoint's limit passes while a capture runs, then `rm -rf` of a folder with an earlier edit) | The checkpoint never includes a change made after its marker: it is marked approximate, lists those paths and shows them at their last version recorded before the marker; the later changes are recorded after it |
 
 ## Deferred coverage
 
 Rules and rows below wait for a feature that is not built yet. Tests already written for part of
 them still name the ID.
 
-- R4: the `agentundo hook claude-code` command (exit 0, no stdout, 200 ms with the agent stopped)
+- R4: the `agentundo hook claude-code` command (exit 0, no stdout, at most 2.3 s with the agent stopped)
 - R6: the menu-bar app's amber status and the check for a Claude Code session without hook events
 - M03: the end-to-end `rm -rf` scenario on the real engine
 - M07: the end-to-end churn scenario (thousands of changes on the real engine)

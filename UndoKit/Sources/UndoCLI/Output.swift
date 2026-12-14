@@ -133,8 +133,10 @@ struct TimelineText {
                     + "  " + Format.ago(snapshot.createdAt, now: now).padding(toLength: 16, withPad: " ", startingAt: 0)
                     + Self.triggerName(snapshot.trigger)
                 if let label = snapshot.label { line += "  \"\(label)\"" }
-                if snapshot.approximate { line += "  (approximate: changes from its last moments may be in the next snapshot)" }
+                let note = snapshot.approximate ? Format.approximateNote(snapshot.approximatePaths) : []
+                if let first = note.first { line += "  " + first }
                 lines.append(line)
+                lines += note.dropFirst().map { "          " + $0 }
                 for missed in snapshot.missedCheckpoints {
                     lines.append("          missed checkpoint \"\(missed.label)\" requested \(Format.short(missed.requestedAt, timeZone: zone)) (approximate: the agent did not answer in time)")
                     if let notice = missed.gapNotice { lines.append("          \(notice)") }

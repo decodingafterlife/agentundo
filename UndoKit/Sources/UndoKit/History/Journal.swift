@@ -384,6 +384,8 @@ public actor Journal {
     public func record(_ draft: SnapshotDraft) async throws -> Snapshot {
         try Self.validate(draft)
         let clock = clock
+        let approximatePaths: String? = draft.approximatePaths.isEmpty
+            ? nil : String(decoding: try JSONEncoder().encode(draft.approximatePaths), as: UTF8.self)
         return try await pool.write { db in
             var caseSensitive = false
             if let folderID = draft.folderID {
@@ -403,10 +405,12 @@ public actor Journal {
             let latest = try Int64.fetchOne(db, sql: "SELECT max(created_at) FROM snapshots") ?? .min
             let createdAt = max(DatabaseTime.nanoseconds(clock.now()), latest)
             try db.execute(sql: """
-                INSERT INTO snapshots (uuid, folder_id, created_at, trigger, label, session_id, agent, approximate)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO snapshots (uuid, folder_id, created_at, trigger, label, session_id, agent, approximate,
+                  approximate_paths)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, arguments: [draft.uuid, draft.folderID, createdAt, draft.trigger.rawValue,
-                                 draft.label, draft.sessionID, draft.agent, draft.approximate])
+                                 draft.label, draft.sessionID, draft.agent, draft.approximate,
+                                 approximatePaths])
             let snapshotID = db.lastInsertedRowID
             try db.execute(sql: "DELETE FROM pending_snapshots WHERE uuid = ?", arguments: [draft.uuid])
             if let restore = draft.finishesRestore {
@@ -448,6 +452,14 @@ public actor Journal {
     private static func validate(_ draft: SnapshotDraft) throws {
         if draft.folderID == nil, !draft.entries.isEmpty || draft.lastEventID != nil {
             throw Problem.invalidEntry("entries need a folder")
+        }
+        if !draft.approximatePaths.isEmpty && (draft.folderID == nil || !draft.approximate) {
+            throw Problem.invalidEntry("approximate paths need a folder and an approximate snapshot")
+        }
+        for path in draft.approximatePaths {
+            do { _ = try PathKey.components(of: path) } catch let problem as PathKey.Problem {
+                throw Problem.invalidPath(path, problem)
+            }
         }
         for entry in draft.entries {
             for path in [entry.relativePath, entry.movedFrom, entry.movedTo].compactMap({ $0 }) {

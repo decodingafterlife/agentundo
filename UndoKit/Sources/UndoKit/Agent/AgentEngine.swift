@@ -67,10 +67,12 @@ public actor AgentEngine {
         public var tickInterval: Duration
         public var heartbeatInterval: Duration
         public var startRetryDelays: [Duration]
-        /// How long a checkpoint from the hook (one with a session) waits for the changes made just
-        /// before it, so the hook's 150 ms budget holds; past it the checkpoint is recorded as
-        /// approximate. Other checkpoints wait `WatchTiming.flushWait`.
-        public var hookFlushWait: Duration
+        /// A checkpoint from the hook (one with a session) waits at most `hookMarkerWait` for its
+        /// flush marker and `hookCheckpointDeadline` in all for the changes made before it to be
+        /// recorded (`HookTiming`); past either it is recorded at once as approximate. Other
+        /// checkpoints use `WatchTiming.flushWait` and `WatchTiming.flushDeadline`.
+        public var hookMarkerWait: Duration
+        public var hookCheckpointDeadline: Duration
         /// How long a stop may spend recording pending changes.
         public var stopFlushDeadline: Duration
         /// How long recording pending changes may take before sleep.
@@ -88,7 +90,8 @@ public actor AgentEngine {
                     heartbeatInterval: Duration = .seconds(60),
                     startRetryDelays: [Duration] = [.seconds(5), .seconds(30), .seconds(300)],
                     stopFlushDeadline: Duration = .seconds(10), sleepFlushDeadline: Duration = .seconds(5),
-                    repeatedCorruptionWindow: TimeInterval = 3600, hookFlushWait: Duration = .milliseconds(100),
+                    repeatedCorruptionWindow: TimeInterval = 3600, hookMarkerWait: Duration = HookTiming.markerWait,
+                    hookCheckpointDeadline: Duration = HookTiming.checkpointDeadline,
                     license: @escaping @Sendable () async -> LicenseStatus = { .noKey }, refusal: String? = nil) {
             self.locations = locations
             self.clock = clock
@@ -99,7 +102,8 @@ public actor AgentEngine {
             self.heartbeatInterval = heartbeatInterval
             self.startRetryDelays = startRetryDelays
             self.stopFlushDeadline = stopFlushDeadline
-            self.hookFlushWait = hookFlushWait
+            self.hookMarkerWait = hookMarkerWait
+            self.hookCheckpointDeadline = hookCheckpointDeadline
             self.sleepFlushDeadline = sleepFlushDeadline
             self.repeatedCorruptionWindow = repeatedCorruptionWindow
             self.license = license
@@ -447,20 +451,16 @@ public actor AgentEngine {
             return .restoreResult(try await confirmRestore(confirm, watcher: watcher))
         case .checkpoint(let path, let label, let sessionID, let agent):
             let (folder, _) = try await resolve(path, journal: journal)
-            var complete = false
-            do {
-                complete = try await watcher.flush(folder: folder.id, wait: sessionID != nil ? configuration.hookFlushWait : nil)
-            } catch {
-                // Recorded later by the watcher; the checkpoint still marks this moment.
-                engineLog.error("changes not recorded before a checkpoint: \(String(describing: error), privacy: .public)")
-            }
-            return .checkpoint(Self.info(try await store.checkpoint(folder: folder.id, label: label, sessionID: sessionID,
-                                                                   agent: agent, approximate: !complete)))
+            let fromHook = sessionID != nil
+            return .checkpoint(Self.info(try await watcher.checkpoint(
+                folder: folder.id, label: label, sessionID: sessionID, agent: agent,
+                markerWait: fromHook ? configuration.hookMarkerWait : nil,
+                deadline: fromHook ? configuration.hookCheckpointDeadline : nil)))
         case .ignoreRules(let id):
             guard let folder = try await journal.folder(id) else { throw AgentError.notFound("folder \(id)") }
             return .ignoreRules(folder.ignoreRules)
         case .setIgnoreRules(let id, let text):
-            _ = try await store.setIgnoreRules(text, folder: id)
+            _ = try await watcher.setIgnoreRules(text, folder: id)
             return .done
         case .doctor:
             return .doctor(await doctor(journal: journal, store: store, watcher: watcher))
@@ -705,7 +705,8 @@ public actor AgentEngine {
     static func info(_ snapshot: Snapshot) -> SnapshotInfo {
         SnapshotInfo(id: snapshot.id, folderID: snapshot.folderID, createdAt: snapshot.createdAt,
                      trigger: snapshot.trigger.rawValue, label: snapshot.label, sessionID: snapshot.sessionID,
-                     approximate: snapshot.approximate)
+                     approximate: snapshot.approximate,
+                     approximatePaths: snapshot.approximatePaths.isEmpty ? nil : snapshot.approximatePaths)
     }
 
     static func agentError(_ error: any Error) -> AgentError {

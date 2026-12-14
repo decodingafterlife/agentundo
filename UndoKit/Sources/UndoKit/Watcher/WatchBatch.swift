@@ -16,16 +16,21 @@ public struct WatchTiming: Sendable, Equatable {
     public var missingRecheck: Duration
     /// How long a flush waits for its marker before recording what it has (`Watcher.flush`).
     public var flushWait: Duration
+    /// How long a flush waits, marker included, for every change before its marker to be recorded,
+    /// when its caller gives no deadline. Past it the flush returns as not complete.
+    public var flushDeadline: Duration
 
     public init(quiet: Duration = .milliseconds(1500), maximumDelay: Duration = .seconds(10),
                 renameHold: Duration = .seconds(1), retryDelays: [Duration] = [.seconds(5), .seconds(30), .seconds(300)],
-                missingRecheck: Duration = .seconds(60), flushWait: Duration = .seconds(2)) {
+                missingRecheck: Duration = .seconds(60), flushWait: Duration = .seconds(2),
+                flushDeadline: Duration = .seconds(60)) {
         self.quiet = quiet
         self.maximumDelay = maximumDelay
         self.renameHold = renameHold
         self.retryDelays = retryDelays
         self.missingRecheck = missingRecheck
         self.flushWait = flushWait
+        self.flushDeadline = flushDeadline
     }
 
     public static let standard = WatchTiming()
@@ -88,6 +93,12 @@ struct WatchBatch {
     }
 
     var isEmpty: Bool { paths.isEmpty && fullRescan == nil && !rootChanged && eventID == nil }
+
+    /// The relative paths waiting to be captured.
+    var pendingPaths: [String] { Array(paths.values) }
+
+    /// A whole-folder rescan is waiting.
+    var needsFullRescan: Bool { fullRescan != nil }
 
     mutating func add(_ events: [FileEvent], at now: Instant) {
         for event in events { add(event, at: now) }

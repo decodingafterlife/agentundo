@@ -28,8 +28,9 @@ extension AgentCallError: CustomStringConvertible {
 
 /// Calls the agent over XPC with a hard deadline.
 ///
-/// Each call opens a connection and invalidates it afterwards. The hook relies on `timeout` (150 ms)
-/// to never block Claude Code: it must finish within 200 ms even when the agent does not answer.
+/// Each call opens a connection and invalidates it afterwards. The hook relies on `timeout`
+/// (`HookTiming.replyDeadline`) to never block Claude Code indefinitely: it finishes within
+/// `HookTiming.limit` even when the agent does not answer.
 public struct AgentClient: Sendable {
     private let makeConnection: @Sendable () -> NSXPCConnection
 

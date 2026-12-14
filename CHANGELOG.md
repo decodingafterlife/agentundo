@@ -79,3 +79,8 @@
   names the tests that cover it, a unit test fails if one has none (features not built yet are
   marked deferred and fail a release), and new tests cover rule 1 (the engine never changes a
   watched folder outside a restore), rule 7 (no network use) and two restore cases.
+- Checkpoints include every change made before them, even while a long capture is running, and
+  never a change made after them: a path changed after the checkpoint before it could be copied is
+  shown at its last version before it and listed, and the checkpoint is marked approximate. The
+  Claude Code hook now waits up to 2 s for a complete checkpoint (usually about 20 ms). A stop,
+  sleep or restore likewise waits until every change made before it is recorded.

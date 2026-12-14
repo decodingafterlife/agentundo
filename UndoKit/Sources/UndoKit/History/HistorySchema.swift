@@ -10,6 +10,7 @@ enum HistorySchema {
         var migrator = DatabaseMigrator()
         migrator.registerMigration("v1", migrate: v1)
         migrator.registerMigration("v2", migrate: v2)
+        migrator.registerMigration("v3", migrate: v3)
         return migrator
     }
 
@@ -27,10 +28,16 @@ enum HistorySchema {
 
     /// A checkpoint whose flush gave up waiting for the changes made just before it (the hook's
     /// short budget) is marked approximate: those changes may be in the next snapshot instead.
-    private static func v2(_ db: Database) throws {
+    static func v2(_ db: Database) throws {
         try db.execute(sql: """
             ALTER TABLE snapshots ADD COLUMN approximate INTEGER NOT NULL DEFAULT 0 CHECK (approximate IN (0, 1))
             """)
+    }
+
+    /// A checkpoint lists the paths it shows at an older version because they changed after its
+    /// marker before they could be copied (a JSON array of relative paths; NULL: none).
+    static func v3(_ db: Database) throws {
+        try db.execute(sql: "ALTER TABLE snapshots ADD COLUMN approximate_paths TEXT")
     }
 
     static func v1(_ db: Database) throws {

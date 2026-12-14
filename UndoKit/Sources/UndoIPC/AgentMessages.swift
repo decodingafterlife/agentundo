@@ -217,10 +217,16 @@ public struct SnapshotInfo: Codable, Sendable, Equatable {
     /// A checkpoint recorded without waiting for every change made just before it: those may be
     /// in the next snapshot instead.
     public var approximate: Bool
+    /// An approximate checkpoint's paths (each with everything below it) shown at their newest
+    /// version recorded before it, not at its marker: they changed after the marker before they
+    /// could be copied, or were not recorded in time. Nil when there are none.
+    public var approximatePaths: [String]?
 
     public init(id: Int64, folderID: Int64?, createdAt: Date, trigger: String, label: String?, sessionID: String?,
-                missedCheckpoints: [MissedCheckpointInfo] = [], approximate: Bool = false) {
+                missedCheckpoints: [MissedCheckpointInfo] = [], approximate: Bool = false,
+                approximatePaths: [String]? = nil) {
         self.approximate = approximate
+        self.approximatePaths = approximatePaths
         self.id = id
         self.folderID = folderID
         self.createdAt = createdAt

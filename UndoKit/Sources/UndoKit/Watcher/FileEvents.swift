@@ -53,7 +53,9 @@ public struct FileEvent: Sendable, Equatable {
 /// `flushBlocking(token:)` was called has been delivered.
 public enum FileEventDelivery: Sendable, Equatable {
     case events([FileEvent])
-    case flushed(UInt64)
+    /// A flush's marker arrived: every event before it has been delivered. `eventID` is the marker's
+    /// own event ID, above every event delivered before it.
+    case flushed(token: UInt64, eventID: UInt64)
 }
 
 /// Events for one folder. Stops when cancelled or deinitialised.
@@ -62,9 +64,9 @@ public final class FileEventSubscription: Sendable {
     private let flushHandler: @Sendable (UInt64) -> Bool
     private let cancelHandler: @Sendable () -> Void
 
-    /// `flush` arranges for `.flushed(token)` to follow every event that already happened; it returns
+    /// `flush` arranges for `.flushed` to follow every event that already happened; it returns
     /// false if that cannot be arranged (the subscription has ended, or its marker could not be
-    /// written): then `.flushed(token)` never comes.
+    /// written): then `.flushed` never comes.
     public init(deliveries: AsyncStream<FileEventDelivery>, flush: @escaping @Sendable (UInt64) -> Bool,
                 cancel: @escaping @Sendable () -> Void) {
         self.deliveries = deliveries
@@ -74,9 +76,9 @@ public final class FileEventSubscription: Sendable {
 
     deinit { cancelHandler() }
 
-    /// Arranges for `.flushed(token)` to be delivered after every event that has already happened.
+    /// Arranges for `.flushed` to be delivered after every event that has already happened.
     /// Returns false if it cannot (the subscription has ended, or the marker could not be written):
-    /// `.flushed(token)` never comes then. Does file system work: call it on a dedicated queue, never
+    /// `.flushed` never comes then. Does file system work: call it on a dedicated queue, never
     /// on Swift concurrency's threads.
     public func flushBlocking(token: UInt64) -> Bool { flushHandler(token) }
 
@@ -208,7 +210,7 @@ private final class FSEventsStream: @unchecked Sendable {
             guard let token else { continue }  // the removal of a marker, the directory itself, a late one
             if !changes.isEmpty { continuation.yield(.events(changes)) }
             changes = []
-            continuation.yield(.flushed(token))
+            continuation.yield(.flushed(token: token, eventID: event.id))
             if unlink(markers + "/" + name) != 0 {
                 watcherLog.error("a flush marker could not be removed: errno \(errno, privacy: .public)")
             }
@@ -224,7 +226,7 @@ private final class FSEventsStream: @unchecked Sendable {
         return String(path.dropFirst(markers.count + 1))
     }
 
-    /// Creates a marker; `.flushed(token)` is delivered when its event arrives.
+    /// Creates a marker; `.flushed` is delivered when its event arrives.
     func flushBlocking(token: UInt64) -> Bool {
         lock.lock()
         let running = stream != nil && continuation != nil

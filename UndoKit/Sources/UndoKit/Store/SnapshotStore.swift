@@ -138,14 +138,16 @@ public actor SnapshotStore {
     /// `rescan`, then saves `eventID` and the volume's `deviceUUID` as where watching resumes.
     /// `trigger` is `baseline` for a folder with no history yet (its first baseline was interrupted).
     public func rescan(folder: FolderID, eventID: UInt64?, deviceUUID: String?,
-                       trigger: SnapshotTrigger = .rescan, progress: CopyProgress? = nil) async throws
+                       trigger: SnapshotTrigger = .rescan, progress: CopyProgress? = nil,
+                       review: CaptureReview? = nil) async throws
         -> CaptureResult
     {
         try await serialized { store in
             let folder = try await store.folder(folder)
             return try await store.run(folder, scope: .everything, rules: try Self.rules(of: folder),
                                        trigger: trigger, label: nil, sessionID: nil, agent: nil,
-                                       events: EventState(id: eventID, deviceUUID: deviceUUID), progress: progress)
+                                       events: EventState(id: eventID, deviceUUID: deviceUUID), progress: progress,
+                                       review: review)
         }
     }
 
@@ -154,17 +156,31 @@ public actor SnapshotStore {
     /// left alone. Returns a result without a snapshot when nothing changed.
     /// `eventID`: the FSEvents event these paths' changes bring the folder up to, saved with the
     /// snapshot (or on its own when nothing changed).
+    /// `review`: see `CaptureReview`.
     public func capture(folder: FolderID, paths: [String], trigger: SnapshotTrigger = .change,
                         label: String? = nil, sessionID: String? = nil, agent: String? = nil,
-                        eventID: UInt64? = nil) async throws -> CaptureResult
+                        eventID: UInt64? = nil, review: CaptureReview? = nil) async throws -> CaptureResult
     {
         try await serialized { store in
             let folder = try await store.folder(folder)
             let roots = try Self.outermost(paths, caseSensitive: folder.caseSensitive)
             return try await store.run(folder, scope: .paths(roots), rules: try Self.rules(of: folder),
                                        trigger: trigger, label: label, sessionID: sessionID, agent: agent,
-                                       events: eventID.map { EventState(id: $0, deviceUUID: folder.deviceUUID) })
+                                       events: eventID.map { EventState(id: $0, deviceUUID: folder.deviceUUID) },
+                                       review: review)
         }
+    }
+
+    /// Records a checkpoint: a snapshot without entries, so the folder's state at it is its newest
+    /// recorded versions. Nothing is copied and it is not queued behind other store operations: a
+    /// capture still running records after it. `approximatePaths` are paths whose newest changes
+    /// it does not include (see `Snapshot.approximatePaths`).
+    public func recordCheckpoint(folder: FolderID, label: String?, sessionID: String?, agent: String?,
+                                 approximate: Bool, approximatePaths: [String] = []) async throws -> Snapshot {
+        try await journal.record(SnapshotDraft(folderID: folder, trigger: .checkpoint, label: label,
+                                               sessionID: sessionID, agent: agent, entries: [],
+                                               approximate: approximate || !approximatePaths.isEmpty,
+                                               approximatePaths: approximatePaths))
     }
 
     /// Replaces the folder's ignore rules. Paths the old rules ignored and the new ones include are
@@ -206,12 +222,12 @@ public actor SnapshotStore {
 
     private func run(_ folder: Folder, scope: CaptureScope, rules: IgnoreRules, trigger: SnapshotTrigger,
                      label: String?, sessionID: String?, agent: String?, events: EventState?,
-                     progress: CopyProgress? = nil) async throws
+                     progress: CopyProgress? = nil, review: CaptureReview? = nil) async throws
         -> CaptureResult
     {
         let result = try await copyAndRecord(folder, scope: scope, rules: rules, trigger: trigger, label: label,
                                              sessionID: sessionID, agent: agent, eventID: events?.id,
-                                             progress: progress)
+                                             progress: progress, review: review)
         // Saved with the snapshot already, unless nothing was recorded or the volume UUID changed. If
         // the agent stops in between, the old state stays: the changes are found again, harmlessly.
         if let events, result.snapshot == nil || events.deviceUUID != folder.deviceUUID || events.id == nil {
@@ -226,18 +242,22 @@ public actor SnapshotStore {
     func copyAndRecord(_ folder: Folder, scope: CaptureScope, rules: IgnoreRules, trigger: SnapshotTrigger,
                        label: String?, sessionID: String?, agent: String?, eventID: UInt64?,
                        recordEmpty: Bool = false, finishesRestore: String? = nil,
-                       progress: CopyProgress? = nil, approximate: Bool = false) async throws
+                       progress: CopyProgress? = nil, approximate: Bool = false,
+                       review: CaptureReview? = nil) async throws
         -> CaptureResult
     {
         let roots: [String]? = if case .paths(let paths) = scope { paths } else { nil }
+        let held = try Set((review?.held ?? []).map { try PathKey.key(for: $0, caseSensitive: folder.caseSensitive) })
         let current = try await journal.currentEntries(folder: folder.id, roots: roots)
         let pending = try await journal.beginSnapshot(folder: folder.id)
         do {
             let partial = try await StoreFiles.makePartialDirectory(pending, in: layout)
-            let job = CopyJob(folderPath: folder.path, device: storeDevice, rules: rules, scope: scope,
+            var draftJob = CopyJob(folderPath: folder.path, device: storeDevice, rules: rules, scope: scope,
                               current: current, excluded: excluded, partialDirectory: partial,
                               storedPrefix: StoreLayout.snapshotRelative(pending), hooks: hooks, cancel: CancelFlag(),
                               progress: progress)
+            draftJob.held = held
+            let job = draftJob
             let outcome = try await withTaskCancellationHandler {
                 try await StoreFiles.perform { try Copier.runBlocking(job) }
             } onCancel: {
@@ -246,6 +266,20 @@ public actor SnapshotStore {
             guard !outcome.entries.isEmpty || recordEmpty else {
                 try await discard(pending)
                 return CaptureResult(snapshot: nil, outcome)
+            }
+            // What was copied may include changes made after a checkpoint's marker: then it is not
+            // recorded, and the capture is made again without those paths.
+            if let review {
+                let caseSensitive = folder.caseSensitive
+                let items = outcome.entries.map { draft in
+                    CaptureReview.Item(draft: draft, previous: (try? PathKey.key(for: draft.relativePath,
+                                                                                caseSensitive: caseSensitive)).flatMap { current[$0] })
+                }
+                let more = await review.check(items)
+                if !more.isEmpty {
+                    try await discard(pending)
+                    throw CaptureHeldBack(paths: more)
+                }
             }
             progress?.set(.recording)
             let layout = layout
@@ -364,4 +398,30 @@ public struct CaptureResult: Sendable, Equatable {
         skippedEngineData = outcome.skippedEngineData
         metadataNotPreserved = outcome.metadataNotPreserved
     }
+}
+
+/// Lets the watcher keep a pending checkpoint free of changes made after its marker. `held` paths
+/// (each with everything below it) are left alone by the capture: not copied, not recorded as
+/// deleted, their history kept. Once the copy is done and before anything is recorded, `check` is
+/// given the entries about to be recorded (each with the history's newest entry for its path) and
+/// returns the paths of those that changed after the marker; if there are any, the capture records
+/// nothing and throws `CaptureHeldBack`.
+public struct CaptureReview: Sendable {
+    public struct Item: Sendable {
+        public var draft: EntryDraft
+        public var previous: Entry?
+    }
+
+    public var held: [String]
+    public var check: @Sendable ([Item]) async -> [String]
+
+    public init(held: [String], check: @escaping @Sendable ([Item]) async -> [String]) {
+        self.held = held
+        self.check = check
+    }
+}
+
+/// A capture that recorded nothing because `paths` changed after a pending checkpoint's marker.
+public struct CaptureHeldBack: Error, Sendable {
+    public var paths: [String]
 }

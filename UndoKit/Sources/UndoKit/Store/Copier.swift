@@ -76,6 +76,9 @@ struct CopyJob: Sendable {
     var current: [String: Entry]
     /// Directories never walked into: the engine's own data.
     var excluded: Set<FileIdentity>
+    /// Path keys left alone, each with everything below it: never copied, never recorded as deleted,
+    /// their history kept as is (a checkpoint holds paths changed after its marker).
+    var held: Set<String> = []
     var partialDirectory: String
     /// `<folder uuid>/<snapshot uuid>`: stored paths are this plus `/` and the relative path.
     var storedPrefix: String
@@ -139,6 +142,7 @@ final class Copier {
 
     init(_ job: CopyJob) {
         self.job = job
+        notDescended = job.held  // the history at and below a held path is kept as is
     }
 
     static func runBlocking(_ job: CopyJob) throws -> CopyOutcome {
@@ -232,6 +236,7 @@ final class Copier {
     private func visit(_ name: String, in directoryFD: Int32, path: String, keys: [String],
                        destination: Destination, recordAll: Bool) throws {
         let key = keys.joined(separator: "/")
+        if job.held.contains(key) { return }
         var info = stat()
         guard fstatat(directoryFD, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
             switch errno {
@@ -338,6 +343,7 @@ final class Copier {
         var parentPath = ""
         for given in components.dropLast() {
             keys.append(PathKey.componentKey(Substring(given), caseSensitive: job.rules.caseSensitive))
+            if job.held.contains(keys.joined(separator: "/")) { return }  // held with everything below it
             guard let component = try Self.nameOnDisk(given, in: directoryFD, path: path) else {
                 recordDeletions(under: rootKey)  // gone
                 return

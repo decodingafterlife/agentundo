@@ -3,6 +3,7 @@ import Foundation
 import os
 import Testing
 @testable import UndoKit
+import UndoIPC
 import UndoTestSupport
 
 /// Short times, so tests do not wait the production 1.5 s for every batch.
@@ -35,6 +36,44 @@ extension Journal {
             try Entry.fetchAll($0, sql: "SELECT * FROM entries WHERE rel_path = ? ORDER BY id", arguments: [path])
         }
     }
+}
+
+/// Holds the store's copy of one file until the test releases it. It blocks the store's own file
+/// queue (as a slow copy would), never the concurrency pool.
+final class CloneGate: Sendable {
+    let name: String
+    private let entered = DispatchSemaphore(value: 0)
+    private let released = DispatchSemaphore(value: 0)
+    /// (armed, already held once)
+    private let state: OSAllocatedUnfairLock<(armed: Bool, done: Bool)>
+
+    /// An unarmed gate lets copies through until `arm()` (a baseline copies the file too).
+    init(_ name: String, armed: Bool = true) {
+        self.name = name
+        state = OSAllocatedUnfairLock(initialState: (armed, false))
+    }
+
+    func arm() { state.withLock { $0.armed = true } }
+
+    /// Called from the clone hook: waits there the first time `path` is copied once armed.
+    func pass(_ path: String) {
+        guard path == name, state.withLock({ state in
+            guard state.armed, !state.done else { return false }
+            state.done = true
+            return true
+        }) else { return }
+        entered.signal()
+        _ = released.wait(timeout: .now() + 60)
+    }
+
+    func waitUntilEntered() async throws {
+        let entered = entered, name = name
+        try await offPool {
+            guard entered.wait(timeout: .now() + 20) == .success else { throw Timeout(what: "the copy of \(name)") }
+        }
+    }
+
+    func release() { released.signal() }
 }
 
 /// A clone-error switch a test turns on and off while the store runs.
@@ -271,6 +310,232 @@ struct ScriptedWatcherTests {
             #expect(try await fixture.journal.activeAlerts().contains { $0.kind == AlertKind.folderReplaced.rawValue })
             #expect(try await fixture.journal.history(of: "impostor.txt").isEmpty)
             #expect(try await fixture.journal.history(of: "a.txt").last?.kind == .file)
+        }
+    }
+
+    @Test("a checkpoint includes every change whose event precedes its marker, even while a capture is running: two at once both wait, and one whose deadline passes is not complete",
+          .safety("M79"))
+    func flushWaitsForEveryEarlierEvent() async throws {
+        let first = CloneGate("first.txt"), second = CloneGate("second.txt"), third = CloneGate("third.txt")
+        let hooks = StoreTestHooks(cloneError: { path in first.pass(path); second.pass(path); third.pass(path); return nil })
+        try await StoreFixture.with(hooks: hooks) { fixture in
+            let source = ScriptedEventSource()
+            // No quiet time: the watcher's own timer starts the next capture the moment one ends.
+            let timing = WatchTiming(quiet: .zero, maximumDelay: .seconds(3), renameHold: .milliseconds(300),
+                                     retryDelays: [.milliseconds(100)], missingRecheck: .milliseconds(200))
+            let watcher = Watcher(store: fixture.store, source: source, timing: timing)
+            let (folder, _) = try await watcher.watch(fixture.watched)
+
+            // A capture is running, held while it copies first.txt...
+            try fixture.write("first.txt", "1")
+            source.send([.itemCreated, .itemIsFile], folder: folder.path, ["first.txt"])
+            try await first.waitUntilEntered()
+            // ...when second.txt changes, and then two checkpoints start.
+            try fixture.write("second.txt", "2")
+            source.send([.itemCreated, .itemIsFile], folder: folder.path, ["second.txt"])
+            let returned = Locked(0)
+            let flushes = (0..<2).map { _ in
+                Task {
+                    let complete = try await watcher.flush(folder: folder.id)
+                    returned.value += 1
+                    return complete
+                }
+            }
+            try await Task.sleep(for: .milliseconds(300))  // both checkpoints are waiting by now
+            first.release()
+            // Whoever starts it, the next capture holds second.txt: neither checkpoint may return yet.
+            try await second.waitUntilEntered()
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(returned.value == 0, "a checkpoint returned before a change made before it was recorded")
+            second.release()
+            for flush in flushes { #expect(try await flush.value, "the checkpoint was not complete") }
+            #expect(try await fixture.journal.history(of: "second.txt").count == 1)
+
+            // A capture that outlasts the checkpoint's deadline: the checkpoint is not complete.
+            try fixture.write("third.txt", "3")
+            source.send([.itemCreated, .itemIsFile], folder: folder.path, ["third.txt"])
+            try await third.waitUntilEntered()
+            let release = Task { try await Task.sleep(for: .seconds(3)); third.release() }
+            let start = ContinuousClock.now
+            let complete = try await watcher.flush(folder: folder.id, deadline: .milliseconds(300))
+            #expect(!complete, "a checkpoint past its deadline was reported complete")
+            #expect(ContinuousClock.now - start < .seconds(2), "the deadline was not kept")
+            third.release()
+            release.cancel()
+            try await waitUntil("third.txt recorded") { try await fixture.journal.history(of: "third.txt").count == 1 }
+
+            // A marker that never comes: what has arrived is still recorded, and the flush is not complete.
+            source.withholdFlushes = true
+            try fixture.write("fourth.txt", "4")
+            source.send([.itemCreated, .itemIsFile], folder: folder.path, ["fourth.txt"])
+            #expect(try await !watcher.flush(folder: folder.id, markerWait: .milliseconds(500)))
+            #expect(try await fixture.journal.history(of: "fourth.txt").count == 1)
+            await watcher.stop()
+        }
+    }
+
+    /// The watcher records a capture the moment its changes arrive (no quiet time), as when an
+    /// agent's edit is still being copied when its next command's checkpoint comes.
+    private static let eagerTiming = WatchTiming(quiet: .zero, maximumDelay: .seconds(3), renameHold: .milliseconds(300),
+                                                 retryDelays: [.milliseconds(100)], missingRecheck: .milliseconds(200))
+
+    @Test("a hook checkpoint waits until an edit made before it is copied; the command after it (rm -rf) is not in it, and restoring to it brings the folder back with the edit",
+          .safety("M79", "M80", "R4"))
+    func hookCheckpointWaitsForTheEdit() async throws {
+        let gate = CloneGate("dir/a.txt", armed: false)
+        let hooks = StoreTestHooks(cloneError: { path in gate.pass(path); return nil })
+        try await StoreFixture.with(hooks: hooks, files: ["dir/a.txt": "v1", "keep.txt": "k"]) { fixture in
+            let source = ScriptedEventSource()
+            let watcher = Watcher(store: fixture.store, source: source, timing: Self.eagerTiming)
+            let (folder, _) = try await watcher.watch(fixture.watched)
+            gate.arm()
+
+            try fixture.write("dir/a.txt", "v2")
+            source.send([.itemModified, .itemIsFile], folder: folder.path, ["dir/a.txt"])
+            try await gate.waitUntilEntered()  // the edit's capture is copying it
+            let returned = Locked(false)
+            let checkpoint = Task {
+                let snapshot = try await watcher.checkpoint(folder: folder.id, label: "before: rm -rf dir", sessionID: "s",
+                                                            agent: "claude-code", markerWait: HookTiming.markerWait,
+                                                            deadline: HookTiming.checkpointDeadline)
+                returned.value = true
+                return snapshot
+            }
+            try await Task.sleep(for: .milliseconds(400))
+            #expect(!returned.value, "the hook returned before the edit made before it was copied")
+            gate.release()
+            let snapshot = try await checkpoint.value
+            #expect(!snapshot.approximate && snapshot.approximatePaths.isEmpty)
+            let versions = try await fixture.journal.history(of: "dir/a.txt")
+            #expect(versions.count == 2 && versions.allSatisfy { $0.snapshotID < snapshot.id }, "\(versions)")
+
+            // The agent's command runs once the hook has returned.
+            try FileManager.default.removeItem(atPath: fixture.path("dir"))
+            source.send([.itemRemoved, .itemIsFile], folder: folder.path, ["dir/a.txt"])
+            source.send([.itemRemoved, .itemIsDir], folder: folder.path, ["dir"])
+            try await watcher.flush(folder: folder.id)
+            #expect(try await fixture.journal.history(of: "dir/a.txt").last?.kind == .deleted)
+            await watcher.stop()
+
+            try await fixture.restore(folder.id, to: .snapshot(snapshot.id))
+            #expect(try contents(fixture.path("dir/a.txt")) == "v2")
+        }
+    }
+
+    @Test("a hook checkpoint whose 2 s limit passes while the edit is still being copied is approximate, lists the path, and never includes the rm -rf that follows it",
+          .safety("M80", "R4"))
+    func hookCheckpointPastItsLimit() async throws {
+        let gate = CloneGate("dir/a.txt", armed: false)
+        let hooks = StoreTestHooks(cloneError: { path in gate.pass(path); return nil })
+        try await StoreFixture.with(hooks: hooks, files: ["dir/a.txt": "v1", "keep.txt": "k"]) { fixture in
+            let source = ScriptedEventSource()
+            let watcher = Watcher(store: fixture.store, source: source, timing: Self.eagerTiming)
+            let (folder, _) = try await watcher.watch(fixture.watched)
+            gate.arm()
+
+            try fixture.write("dir/a.txt", "v2")
+            source.send([.itemModified, .itemIsFile], folder: folder.path, ["dir/a.txt"])
+            try await gate.waitUntilEntered()
+            let start = ContinuousClock.now
+            // The 2 s limit, made to pass sooner.
+            let snapshot = try await watcher.checkpoint(folder: folder.id, label: "before: rm -rf dir", sessionID: "s",
+                                                        agent: "claude-code", markerWait: HookTiming.markerWait,
+                                                        deadline: .milliseconds(500))
+            #expect(ContinuousClock.now - start < .milliseconds(1_500), "the limit was not kept")
+            #expect(snapshot.approximate && snapshot.approximatePaths == ["dir/a.txt"], "\(snapshot)")
+
+            // The agent's command runs; then the held copy goes on and finds the folder gone.
+            try FileManager.default.removeItem(atPath: fixture.path("dir"))
+            source.send([.itemRemoved, .itemIsFile], folder: folder.path, ["dir/a.txt"])
+            source.send([.itemRemoved, .itemIsDir], folder: folder.path, ["dir"])
+            gate.release()
+            try await waitUntil("the deletion recorded") {
+                try await fixture.journal.history(of: "dir/a.txt").last?.kind == .deleted
+            }
+            let later = try await fixture.journal.history(of: "dir/a.txt").filter { $0.snapshotID > 1 }
+            #expect(later.allSatisfy { $0.snapshotID > snapshot.id }, "recorded before the checkpoint: \(later)")
+            await watcher.stop()
+
+            // The folder comes back as last recorded before the checkpoint: the edit could not be copied in time.
+            try await fixture.restore(folder.id, to: .snapshot(snapshot.id))
+            #expect(try contents(fixture.path("dir/a.txt")) == "v1")
+            #expect(try contents(fixture.path("keep.txt")) == "k")
+        }
+    }
+
+    @Test("a change made after a checkpoint's marker that a running capture copies before its event arrives is not in the checkpoint: listed, shown at its version before",
+          .safety("M80"))
+    func changeAfterTheMarkerReadByARunningCapture() async throws {
+        let gate = CloneGate("a.txt", armed: false)
+        let late = Locked<(@Sendable () -> Void)?>(nil)
+        let hooks = StoreTestHooks(cloneError: { path in gate.pass(path); return nil },
+                                   afterCopy: { copied in if copied == 2 { late.value?(); late.value = nil } })
+        try await StoreFixture.with(hooks: hooks, files: ["a.txt": "a1", "b.txt": "b1"]) { fixture in
+            let source = ScriptedEventSource()
+            let watcher = Watcher(store: fixture.store, source: source, timing: Self.eagerTiming)
+            let (folder, _) = try await watcher.watch(fixture.watched)
+            gate.arm()
+
+            try fixture.write("a.txt", "a2")
+            try fixture.write("b.txt", "b2")
+            source.send([.itemModified, .itemIsFile], folder: folder.path, ["a.txt", "b.txt"])
+            try await gate.waitUntilEntered()  // copying a.txt; b.txt is next
+            let checkpoint = Task {
+                try await watcher.checkpoint(folder: folder.id, label: "before", sessionID: "s", agent: "claude-code",
+                                             markerWait: HookTiming.markerWait, deadline: HookTiming.checkpointDeadline)
+            }
+            try await Task.sleep(for: .milliseconds(200))  // its marker has come
+            // Another program changes b.txt after the marker; the capture copies the new version, and
+            // only then does the change's event arrive.
+            try fixture.write("b.txt", "b3")
+            late.value = { source.send([.itemModified, .itemIsFile], folder: folder.path, ["b.txt"]) }
+            gate.release()
+            let snapshot = try await checkpoint.value
+            #expect(snapshot.approximate && snapshot.approximatePaths == ["b.txt"], "\(snapshot)")
+            try await watcher.flush(folder: folder.id)
+            #expect(try await fixture.journal.history(of: "b.txt").last.map { $0.snapshotID > snapshot.id } == true)
+            await watcher.stop()
+
+            try await fixture.restore(folder.id, to: .snapshot(snapshot.id))
+            #expect(try contents(fixture.path("a.txt")) == "a2")  // the change before the marker
+            #expect(try contents(fixture.path("b.txt")) == "b1")  // never b3
+        }
+    }
+
+    @Test("a deletion made after a checkpoint's marker that a running capture finds before its event arrives is not in the checkpoint",
+          .safety("M80"))
+    func deletionAfterTheMarkerFoundByARunningCapture() async throws {
+        let gate = CloneGate("dir/a.txt", armed: false)
+        let late = Locked<(@Sendable () -> Void)?>(nil)
+        let hooks = StoreTestHooks(cloneError: { path in gate.pass(path); return nil },
+                                   afterCopy: { _ in late.value?(); late.value = nil })
+        try await StoreFixture.with(hooks: hooks, files: ["dir/a.txt": "a1", "dir/b.txt": "b1"]) { fixture in
+            let source = ScriptedEventSource()
+            let watcher = Watcher(store: fixture.store, source: source, timing: Self.eagerTiming)
+            let (folder, _) = try await watcher.watch(fixture.watched)
+            gate.arm()
+
+            try fixture.write("dir/a.txt", "a2")
+            source.send([.itemModified, .itemIsDir], folder: folder.path, ["dir"])  // the capture walks all of dir
+            try await gate.waitUntilEntered()
+            let checkpoint = Task {
+                try await watcher.checkpoint(folder: folder.id, label: "before", sessionID: "s", agent: "claude-code",
+                                             markerWait: HookTiming.markerWait, deadline: HookTiming.checkpointDeadline)
+            }
+            try await Task.sleep(for: .milliseconds(200))  // its marker has come
+            // Deleted after the marker; the capture finds it gone, and only then does the event arrive.
+            try FileManager.default.removeItem(atPath: fixture.path("dir/b.txt"))
+            late.value = { source.send([.itemRemoved, .itemIsFile], folder: folder.path, ["dir/b.txt"]) }
+            gate.release()
+            let snapshot = try await checkpoint.value
+            #expect(snapshot.approximate && snapshot.approximatePaths == ["dir/b.txt"], "\(snapshot)")
+            try await watcher.flush(folder: folder.id)
+            #expect(try await fixture.journal.history(of: "dir/b.txt").last.map { $0.kind == .deleted && $0.snapshotID > snapshot.id } == true)
+            await watcher.stop()
+
+            try await fixture.restore(folder.id, to: .snapshot(snapshot.id))
+            #expect(try contents(fixture.path("dir/a.txt")) == "a2")
+            #expect(try contents(fixture.path("dir/b.txt")) == "b1")  // the deletion after the marker is not in it
         }
     }
 

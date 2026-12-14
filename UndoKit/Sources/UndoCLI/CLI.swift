@@ -322,6 +322,7 @@ struct Session {
         guard case .checkpoint(let snapshot) = response else { throw unexpected(response) }
         emit(snapshot) {
             "Checkpoint \(snapshot.id) at \(when(snapshot.createdAt))" + (snapshot.label.map { ": \($0)" } ?? "")
+                + (snapshot.approximate ? "\n" + Format.approximateNote(snapshot.approximatePaths).joined(separator: "\n") : "")
                 + "\nRestore to it with: agentundo restore \(word(path)) --at checkpoint:\(snapshot.id)"
         }
         return .success

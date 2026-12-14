@@ -113,11 +113,12 @@ public final class ScriptedEventSource: FileEventSource {
             removed?.continuation.finish()
         }
         return FileEventSubscription(deliveries: deliveries, flush: { [state] token in
-            guard let (subscriber, withhold) = state.withLock({ state in
-                state.subscribers[key].map { ($0, state.withholdFlushes) }
+            // The marker counts as no earlier than every event sent so far (its ID is the current one).
+            guard let (subscriber, withhold, eventID) = state.withLock({ state -> (Subscriber, Bool, UInt64)? in
+                state.subscribers[key].map { ($0, state.withholdFlushes, state.currentID) }
             }) else { return false }
             if withhold { return true }
-            if case .enqueued = subscriber.continuation.yield(.flushed(token)) { return true }
+            if case .enqueued = subscriber.continuation.yield(.flushed(token: token, eventID: eventID)) { return true }
             return false
         }, cancel: remove)
     }

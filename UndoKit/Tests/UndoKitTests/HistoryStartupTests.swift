@@ -117,7 +117,7 @@ struct HistoryStartupTests {
         let again = try await Journal.open(at: temp.database, clock: clock, migrator: futureMigrator)
         #expect(try await again.integrityCheck() == ["ok"])
         let applied = try await again.withReader { try futureMigrator.appliedIdentifiers($0) }
-        #expect(applied == ["v1", "v2", "v999"])
+        #expect(applied == ["v1", "v2", "v3", "v999"])
         try await again.close()
     }
 
@@ -161,6 +161,38 @@ struct HistoryStartupTests {
         try await journal.close()
     }
 
+    @Test("v3: snapshots recorded under v2 have no approximate paths; a checkpoint's paths are kept byte for byte, newlines included",
+          .safety("M80"))
+    func approximatePathsMigration() async throws {
+        let temp = try TemporaryLocations()
+        let clock = TestWallClock()
+        var v2Only = DatabaseMigrator()
+        v2Only.registerMigration("v1", migrate: HistorySchema.v1)
+        v2Only.registerMigration("v2", migrate: HistorySchema.v2)
+        let old = try await Journal.open(at: temp.database, clock: clock, migrator: v2Only)
+        let folder = try await old.addFolder(path: "/nonexistent/project", caseSensitive: false)
+        let beforeID = try await old.withWriter { db in
+            try db.execute(sql: """
+                INSERT INTO snapshots (uuid, folder_id, created_at, trigger, approximate) VALUES ('S1', ?, 1, 'checkpoint', 1)
+                """, arguments: [folder.id])
+            return db.lastInsertedRowID
+        }
+        try await old.close()
+
+        let journal = try await Journal.open(at: temp.database, clock: clock)
+        let reread = try #require(try await journal.snapshot(beforeID))
+        #expect(reread.approximate && reread.approximatePaths.isEmpty)
+        let paths = ["dist", "caf\u{0065}\u{0301}/line\nbreak.txt"]
+        let marked = try await journal.record(SnapshotDraft(folderID: folder.id, trigger: .checkpoint, entries: [],
+                                                            approximate: true, approximatePaths: paths))
+        #expect(try await journal.snapshot(marked.id)?.approximatePaths.map { Array($0.utf8) } == paths.map { Array($0.utf8) })
+        await #expect(throws: Journal.Problem.self) {
+            _ = try await journal.record(SnapshotDraft(folderID: folder.id, trigger: .checkpoint, entries: [],
+                                                       approximate: false, approximatePaths: ["dist"]))
+        }
+        try await journal.close()
+    }
+
     @Test("a database with data is backed up before a new migration runs")
     func backupBeforeMigration() async throws {
         let temp = try TemporaryLocations()
@@ -180,7 +212,7 @@ struct HistoryStartupTests {
             (try HistorySchema.migrator.appliedIdentifiers(db), try Int.fetchOne(db, sql: "SELECT count(*) FROM folders"))
         }
         try queue.close()
-        #expect(applied == ["v1", "v2"])
+        #expect(applied == ["v1", "v2", "v3"])
         #expect(folders == 1)
         // A new database has nothing to lose: no backup.
         let fresh = try TemporaryLocations()

@@ -18,8 +18,9 @@ package struct WatcherTestHooks: Sendable {
 ///
 /// - Events are collected per folder (`WatchBatch`) and recorded once they settle: after
 ///   `quiet` without events, at most `maximumDelay` after the first one, and with both halves of a
-///   rename in the same capture. `flush(folder:)` records at once (checkpoints use it), after
-///   waiting, for at most `WatchTiming.flushWait`, for every change made before it to arrive.
+///   rename in the same capture. `flush(folder:)` records every change made before it at once;
+///   `checkpoint` records a point that includes every change made before its marker and none
+///   made after it.
 /// - The last event ID whose changes are recorded is saved with each snapshot. After a restart,
 ///   watching resumes from it when the volume's FSEvents UUID is unchanged and the ID is not newer
 ///   than the current one; FSEvents then replays what changed meanwhile (recorded with trigger
@@ -67,10 +68,52 @@ public actor Watcher {
     private var failureHandler: (@Sendable (any Error) async -> Void)?
     private var nextFlushToken: UInt64 = 0
     private var flushWaiters: [UInt64: FlushWaiter] = [:]
+    private var recordWaiters: [UInt64: RecordWaiter] = [:]
+    /// Folders with an operation running (see `takeTurn`), and those waiting for their turn.
+    private var busyFolders = Set<FolderID>()
+    private var turnWaiters: [FolderID: [(UInt64, CheckedContinuation<Bool, Never>)]] = [:]
 
+    /// A checkpoint being recorded (see `checkpoint`).
+    private struct PendingCheckpoint {
+        /// Its marker's flush token, and the marker's event ID once it has come.
+        var token: UInt64
+        var deadline: ContinuousClock.Instant
+        /// The time (the clock file change times use) just before its marker was made: an item whose
+        /// change time is not earlier may have changed after the marker.
+        var startedAt: FileTime
+        var marker: UInt64?
+        /// Events received since it started that may be later than its marker: all of them until the
+        /// marker comes, then those after it. They join the batch once it is recorded.
+        var withheld: [FileEvent] = []
+        /// Paths with events after the marker, by path key (their changes may be ours: our clones).
+        var later: [String: String] = [:]
+        /// Events after the marker that cannot be tied to paths (events lost): every deletion a
+        /// capture finds may be later than the marker.
+        var laterUnknown = false
+        /// Paths captures leave alone until it is recorded, by path key, each with everything below
+        /// it: a capture found them changed after the marker. It shows them at their version recorded
+        /// before it, and lists them.
+        var heldBack: [String: String] = [:]
+        /// The newest review marker's event ID.
+        var lastMarker: UInt64 = 0
+    }
+
+    /// A flush waiting for its marker; resumed with the marker's event ID, or nil if it did not come.
     private struct FlushWaiter {
         var folder: FolderID
-        var continuation: CheckedContinuation<Bool, Never>
+        var continuation: CheckedContinuation<UInt64?, Never>
+        var timer: Task<Void, Never>?
+    }
+
+    /// A flush waiting for the folder's changes to be recorded through an event ID, and by the
+    /// capture numbered `take` (see `FolderWatch.takes`). Resumed with true once they are, false at
+    /// its deadline or when the folder stops being watched (or goes missing, or unreadable), and with
+    /// an error when a capture fails.
+    private struct RecordWaiter {
+        var folder: FolderID
+        var through: UInt64
+        var take: UInt64
+        var continuation: CheckedContinuation<Bool, any Error>
         var timer: Task<Void, Never>?
     }
 
@@ -83,6 +126,23 @@ public actor Watcher {
         var timer: Task<Void, Never>?
         var recheck: Task<Void, Never>?
         var capture: Task<Void, Never>?
+        /// The highest event ID delivered for the folder (events and flush markers). Events of one
+        /// volume arrive in order, so everything up to it has been received.
+        var receivedThrough: UInt64 = 0
+        /// The highest event ID whose changes, and every earlier one's, are recorded.
+        var recordedThrough: UInt64 = 0
+        /// What `receivedThrough` was when the running capture took the batch: recorded once it
+        /// succeeds.
+        var captureThrough: UInt64 = 0
+        /// Captures started so far (the running one is number `takes`), and the number of the last
+        /// one that succeeded. A batch can hold work no event ID stands for (a rescan requested at
+        /// start or after a restart, a check of the folder itself): a flush also waits for the
+        /// capture that takes the batch as it is.
+        var takes: UInt64 = 0
+        var recordedTakes: UInt64 = 0
+        /// What the running capture took.
+        var runningFlush: WatchFlush?
+        var checkpoint: PendingCheckpoint?
         var failures = 0
         /// Nothing was recorded for the folder yet (its baseline was interrupted): the first full
         /// rescan records a baseline.
@@ -215,7 +275,7 @@ public actor Watcher {
             await withTaskGroup(of: Void.self) { group in
                 for id in ids {
                     group.addTask {
-                        do { try await self.flush(folder: id) } catch {
+                        do { try await self.flush(folder: id, deadline: deadline) } catch {
                             // Not recorded now: found later by replay or rescan.
                             watcherLog.error("pending changes not recorded: \(String(describing: error), privacy: .public)")
                         }
@@ -239,54 +299,385 @@ public actor Watcher {
     @discardableResult
     public func unwatch(folder id: FolderID) async throws -> Date {
         if watches[id] != nil {
-            do { try await flush(folder: id) } catch {
-                watcherLog.error("pending changes not recorded at unwatch: \(String(describing: error), privacy: .public)")
+            _ = await takeTurn(id, until: nil)
+            defer { endTurn(id) }
+            if watches[id] != nil {
+                do { _ = try await flushNow(id, markerWait: nil, deadline: nil) } catch {
+                    watcherLog.error("pending changes not recorded at unwatch: \(String(describing: error), privacy: .public)")
+                }
+                stopWatching(id)
+                if let folder = watches[id]?.folder { await removeMarkers(of: folder) }
+                watches[id] = nil
             }
-            stopWatching(id)
-            if let folder = watches[id]?.folder { await removeMarkers(of: folder) }
-            watches[id] = nil
         }
         return try await store.unwatch(folder: id)
     }
 
-    /// Records the folder's changes now. First every event of a change made before the call is
-    /// collected (checkpoints call this before recording, so they include the changes just made):
-    /// a marker goes through the folder's event stream and the flush waits for it, for at most
-    /// `wait` (`WatchTiming.flushWait` if nil). Returns whether the marker arrived; if not (timed
-    /// out, the folder not streaming, the marker not made), what has arrived is recorded anyway and
-    /// the last changes may come in a later snapshot.
+    // MARK: Taking turns
+
+    /// Flushes, checkpoints, restores and ignore-rule changes of one folder run one at a time: a
+    /// checkpoint must not see another operation record what it holds back. Returns false if
+    /// `deadline` passed first (the caller then has no turn and must not call `endTurn`).
+    private func takeTurn(_ id: FolderID, until deadline: ContinuousClock.Instant?) async -> Bool {
+        guard busyFolders.contains(id) else {
+            busyFolders.insert(id)
+            return true
+        }
+        nextFlushToken += 1
+        let token = nextFlushToken
+        return await withCheckedContinuation { continuation in
+            turnWaiters[id, default: []].append((token, continuation))
+            guard let deadline else { return }
+            Task { [weak self] in
+                try? await Task.sleep(until: deadline, clock: .continuous)
+                await self?.turnTimedOut(id, token)
+            }
+        }
+    }
+
+    private func endTurn(_ id: FolderID) {
+        if var waiting = turnWaiters[id], !waiting.isEmpty {
+            let next = waiting.removeFirst()
+            turnWaiters[id] = waiting.isEmpty ? nil : waiting
+            next.1.resume(returning: true)  // the turn passes on; the folder stays busy
+        } else {
+            busyFolders.remove(id)
+        }
+    }
+
+    private func turnTimedOut(_ id: FolderID, _ token: UInt64) {
+        guard let index = turnWaiters[id]?.firstIndex(where: { $0.0 == token }) else { return }
+        let waiter = turnWaiters[id]!.remove(at: index)
+        if turnWaiters[id]?.isEmpty == true { turnWaiters[id] = nil }
+        waiter.1.resume(returning: false)
+    }
+
+    // MARK: Flushing
+
+    /// Records the folder's changes now, and returns once every change made before the call is
+    /// recorded. First a marker goes through the folder's event stream: the marker's event comes
+    /// after every earlier event. Then the flush waits until the folder is recorded through the
+    /// marker's event ID, whoever starts the captures that do it (a capture already running, the
+    /// watcher's timer, or this flush when nothing else will). Changes made after the marker may be
+    /// recorded too: use `checkpoint` for a point in the history that must not include them.
+    ///
+    /// The marker is waited for at most `markerWait` (`WatchTiming.flushWait` if nil), the whole
+    /// flush at most `deadline` (`WatchTiming.flushDeadline` if nil). Returns true only if the marker
+    /// arrived and everything before it was recorded in time. Otherwise (no marker, the deadline
+    /// passed, the folder not streaming, gone or unreadable) it returns false and the last changes
+    /// come in a later snapshot. Throws `WatchFailure` when a capture fails meanwhile.
     @discardableResult
-    public func flush(folder id: FolderID, wait: Duration? = nil) async throws -> Bool {
+    public func flush(folder id: FolderID, markerWait: Duration? = nil, deadline limit: Duration? = nil) async throws -> Bool {
+        guard watches[id] != nil else { throw SnapshotStore.Problem.unknownFolder(id) }
+        let deadline = ContinuousClock.now + (limit ?? timing.flushDeadline)
+        guard await takeTurn(id, until: deadline) else { return false }
+        defer { endTurn(id) }
+        return try await flushNow(id, markerWait: markerWait, deadline: deadline)
+    }
+
+    /// `flush`, with the folder's turn already taken.
+    private func flushNow(_ id: FolderID, markerWait: Duration?, deadline: ContinuousClock.Instant?) async throws -> Bool {
         guard let watch = watches[id] else { throw SnapshotStore.Problem.unknownFolder(id) }
-        var complete = false
+        let deadline = deadline ?? ContinuousClock.now + timing.flushDeadline
+        var marker: UInt64?
         if let subscription = watch.subscription {
             nextFlushToken += 1
-            let token = nextFlushToken
-            let limit = wait ?? timing.flushWait
-            complete = await withCheckedContinuation { continuation in
-                let timer = Task { [weak self] in
-                    do { try await Task.sleep(for: limit) } catch { return }  // cancelled: the marker came
-                    await self?.flushTimedOut(token)
-                }
-                flushWaiters[token] = FlushWaiter(folder: id, continuation: continuation, timer: timer)
-                eventFlushQueue.async {
-                    if !subscription.flushBlocking(token: token) {
-                        Task { await self.finishFlush(token, complete: false) }
-                    }
+            marker = await sendMarker(id, token: nextFlushToken, subscription: subscription,
+                                      wait: min(deadline - .now, markerWait ?? timing.flushWait))
+        }
+        guard let current = watches[id] else { return false }
+        // Without the marker, record at least what has arrived; the flush is then not complete.
+        let recorded = try await waitUntilRecorded(id, through: marker ?? current.receivedThrough, deadline: deadline)
+        return marker != nil && recorded
+    }
+
+    /// Sends a marker through the folder's event stream and waits for it, at most `wait`. Returns its
+    /// event ID: every event before it has been received. Nil if it did not come.
+    private func sendMarker(_ id: FolderID, token: UInt64, subscription: FileEventSubscription, wait: Duration) async
+        -> UInt64?
+    {
+        guard wait > .zero else { return nil }
+        return await withCheckedContinuation { continuation in
+            let timer = Task { [weak self] in
+                do { try await Task.sleep(for: wait) } catch { return }  // cancelled: the marker came
+                await self?.flushTimedOut(token)
+            }
+            flushWaiters[token] = FlushWaiter(folder: id, continuation: continuation, timer: timer)
+            eventFlushQueue.async {
+                if !subscription.flushBlocking(token: token) {
+                    Task { await self.finishFlush(token, eventID: nil) }
                 }
             }
         }
-        await watches[id]?.capture?.value
-        guard watches[id] != nil else { return complete }
-        if watches[id]?.batch.isEmpty == false { await startCapture(id)?.value }
-        if case .failing(let reason) = watches[id]?.status.state { throw WatchFailure(reason: reason) }
-        return complete
+    }
+
+    // MARK: Checkpoints
+
+    /// Records a checkpoint: a point in the folder's history that includes every change whose event
+    /// precedes the checkpoint's marker, and never a change made after it.
+    ///
+    /// From the start, events are held aside; when the marker comes, those before it join the batch
+    /// and later ones wait until the checkpoint is recorded. Every capture whose copy ends while the
+    /// checkpoint is pending is reviewed before it is recorded (`review`): what changed after the
+    /// checkpoint began (by change time, or for a deletion by its event) is held back, and the
+    /// capture is made again without it. Once everything before the marker is recorded, the
+    /// checkpoint is recorded (database only, before any other capture of the folder), then what was
+    /// held aside and back is recorded after it.
+    ///
+    /// The marker is waited for at most `markerWait` (`WatchTiming.flushWait` if nil), the whole
+    /// checkpoint at most `deadline` (`WatchTiming.flushDeadline` if nil). Paths held back, and when
+    /// the marker did not come or the deadline passed, every path not yet recorded, are listed in
+    /// `Snapshot.approximatePaths` and shown at their newest version recorded before it: the
+    /// checkpoint is approximate, never later than its marker. A capture still running then records
+    /// after the checkpoint.
+    public func checkpoint(folder id: FolderID, label: String?, sessionID: String?, agent: String?,
+                           markerWait: Duration? = nil, deadline limit: Duration? = nil) async throws -> Snapshot {
+        let deadline = ContinuousClock.now + (limit ?? timing.flushDeadline)
+        func recordNow(_ paths: [String]) async throws -> Snapshot {
+            try await store.recordCheckpoint(folder: id, label: label, sessionID: sessionID, agent: agent,
+                                             approximate: true, approximatePaths: paths)
+        }
+        guard watches[id] != nil else { return try await recordNow([]) }
+        // Another operation on the folder (a long restore) outlasting the deadline: recorded now, before
+        // what it records.
+        guard await takeTurn(id, until: deadline) else { return try await recordNow(pendingPaths(id)) }
+        defer { endTurn(id) }
+        guard let watch = watches[id], let subscription = watch.subscription, watch.status.state == .watching else {
+            // Not streaming (paused, missing, unreadable, failing): nothing pending can be told apart.
+            return try await recordNow(pendingPaths(id))
+        }
+        nextFlushToken += 1
+        let token = nextFlushToken
+        var now = timespec()
+        clock_gettime(CLOCK_REALTIME, &now)
+        let receivedBefore = watch.receivedThrough
+        watches[id]?.checkpoint = PendingCheckpoint(token: token, deadline: deadline, startedAt: FileTime(now))
+        do {
+            let marker = await sendMarker(id, token: token, subscription: subscription,
+                                          wait: min(deadline - .now, markerWait ?? timing.flushWait))
+            // Without the marker, what was pending at the start is still recorded (reviewed like any
+            // capture); events since then cannot be told apart and stay aside. The checkpoint is then
+            // approximate.
+            var complete = false
+            do {
+                let recorded = try await waitUntilRecorded(id, through: marker ?? receivedBefore, deadline: deadline)
+                complete = marker != nil && recorded
+            } catch {
+                watcherLog.error("a checkpoint's changes were not recorded: \(String(describing: error), privacy: .public)")
+            }
+            let snapshot: Snapshot
+            if complete, let pending = watches[id]?.checkpoint {
+                let held = Self.outermostPaths(Array(pending.heldBack.values), caseSensitive: watch.folder.caseSensitive)
+                snapshot = try await store.recordCheckpoint(folder: id, label: label, sessionID: sessionID, agent: agent,
+                                                            approximate: !held.isEmpty, approximatePaths: held)
+            } else {
+                snapshot = try await recordNow(pendingPaths(id))
+            }
+            releaseCheckpoint(id, token)
+            return snapshot
+        } catch {
+            releaseCheckpoint(id, token)
+            throw error
+        }
+    }
+
+    /// Ends a pending checkpoint: what it held back goes into the batch, to be recorded after it.
+    private func releaseCheckpoint(_ id: FolderID, _ token: UInt64) {
+        guard let pending = watches[id]?.checkpoint, pending.token == token else { return }
+        watches[id]?.checkpoint = nil
+        if !pending.heldBack.isEmpty {
+            watches[id]?.batch.restore(WatchFlush(paths: Array(pending.heldBack.values)), at: .now)
+        }
+        if !pending.withheld.isEmpty { add(pending.withheld, to: id) }
+        if let watch = watches[id] {
+            watches[id]?.receivedThrough = max(watch.receivedThrough, pending.lastMarker)
+        }
+        scheduleFlush(id)
+    }
+
+    /// Paths with changes not recorded yet (the batch, the running capture, what a checkpoint holds),
+    /// outermost only and at most 1,000; empty when a whole-folder rescan is pending (they cannot be
+    /// named).
+    private func pendingPaths(_ id: FolderID) -> [String] {
+        guard let watch = watches[id] else { return [] }
+        var paths = watch.batch.pendingPaths
+        if let running = watch.runningFlush {
+            if running.fullRescan != nil { return [] }
+            paths += running.paths
+        }
+        if let pending = watch.checkpoint {
+            paths += pending.heldBack.values
+            // Before the marker comes, events held aside may be earlier than it.
+            if pending.marker == nil { paths += pending.withheld.compactMap { relativePath(of: $0, in: watch) } }
+        }
+        if watch.batch.needsFullRescan { return [] }
+        return Array(Self.outermostPaths(paths, caseSensitive: watch.folder.caseSensitive).prefix(1_000))
+    }
+
+    static func outermostPaths(_ paths: [String], caseSensitive: Bool) -> [String] {
+        (try? SnapshotStore.outermost(paths.filter { !$0.isEmpty }, caseSensitive: caseSensitive)) ?? paths
+    }
+
+    /// The path an event names, relative to the folder, if it is a path a capture would look at
+    /// (not the folder itself, not ignored).
+    private func relativePath(of event: FileEvent, in watch: FolderWatch) -> String? {
+        let root = watch.folder.path.count > 1 && watch.folder.path.hasSuffix("/") ? String(watch.folder.path.dropLast()) : watch.folder.path
+        guard event.path.hasPrefix(root + "/") else { return nil }
+        var relative = String(event.path.dropFirst(root.count + 1))
+        while relative.hasSuffix("/") { relative.removeLast() }
+        guard !relative.isEmpty else { return nil }
+        if (try? watch.batch.rules.isIgnored(relative, isDirectory: event.flags.contains(.itemIsDir))) == true { return nil }
+        return relative
+    }
+
+    /// Events received while a checkpoint is pending. Before its marker has come, they wait aside
+    /// (sorted out when it comes); after it, they are later than the marker: their paths are held.
+    private func withhold(_ events: [FileEvent], folder id: FolderID) {
+        guard var pending = watches[id]?.checkpoint, let watch = watches[id] else { return }
+        pending.withheld += events
+        if pending.marker != nil { noteLater(events, in: &pending, watch: watch) }
+        watches[id]?.checkpoint = pending
+    }
+
+    private func noteLater(_ events: [FileEvent], in pending: inout PendingCheckpoint, watch: FolderWatch) {
+        for event in events where !event.flags.contains(.historyDone) {
+            let root = watch.folder.path.count > 1 && watch.folder.path.hasSuffix("/") ? String(watch.folder.path.dropLast()) : watch.folder.path
+            let lost: FileEventFlags = [.userDropped, .kernelDropped, .eventIDsWrapped, .rootChanged]
+            if !event.flags.isDisjoint(with: lost) || (event.path == root && event.flags.contains(.mustScanSubDirs))
+                || (event.path != root && !event.path.hasPrefix(root + "/")) {
+                pending.laterUnknown = true  // which paths changed cannot be told
+                continue
+            }
+            guard let relative = relativePath(of: event, in: watch),
+                  let key = try? PathKey.key(for: relative, caseSensitive: watch.folder.caseSensitive) else { continue }
+            pending.later[key] = relative
+        }
+    }
+
+    /// The checkpoint's marker came: events before it join the batch, later ones stay aside.
+    private func checkpointMarkerArrived(_ id: FolderID, _ marker: UInt64) {
+        guard var pending = watches[id]?.checkpoint, let watch = watches[id] else { return }
+        pending.marker = marker
+        let earlier = pending.withheld.filter { $0.id <= marker }
+        pending.withheld.removeAll { $0.id <= marker }
+        noteLater(pending.withheld, in: &pending, watch: watch)
+        watches[id]?.checkpoint = pending
+        if !earlier.isEmpty { add(earlier, to: id) }
+        if let current = watches[id] {
+            watches[id]?.receivedThrough = max(current.receivedThrough, marker)
+            if current.batch.isEmpty && current.capture == nil {
+                watches[id]?.recordedThrough = max(current.recordedThrough, marker)
+            }
+        }
+    }
+
+    /// Run when a capture's copy is done, before it is recorded, with the entries it is about to
+    /// record. If a checkpoint is pending, the copy ended after it started and may hold changes made
+    /// after its marker. Returns the paths of those entries (the capture is then made again without
+    /// them):
+    /// - an item whose change time is not earlier than the checkpoint's start (a change time cannot
+    ///   be set, and our own clones of an item leave it as it is). A folder's change time also moves
+    ///   when its contents change, and those are checked one by one: the same folder (inode) with
+    ///   the same mode and flags is taken as is, only its dates may be later;
+    /// - a deletion with an event after the marker (a deletion has no time; a marker sent now comes
+    ///   after the events of every deletion this capture found), or every deletion if the marker or
+    ///   that marker did not come or events were lost.
+    private func review(_ id: FolderID, entries: [CaptureReview.Item]) async -> [String] {
+        guard let pending = watches[id]?.checkpoint, let watch = watches[id] else { return [] }
+        var later: [String] = []
+        var deletions: [String] = []
+        for item in entries {
+            let entry = item.draft
+            if entry.kind == .deleted {
+                deletions.append(entry.relativePath)
+            } else if let ctime = entry.ctime, Self.isEarlier(ctime, than: pending.startedAt) {
+                continue  // as it was before the checkpoint began
+            } else if entry.kind == .dir, let previous = item.previous, previous.kind == .dir,
+                      previous.inode == entry.inode, previous.mode == entry.mode, previous.bsdFlags == entry.bsdFlags {
+                continue  // only its contents changed
+            } else {
+                later.append(entry.relativePath)
+            }
+        }
+        guard !deletions.isEmpty else { return later }
+        var reviewed: UInt64?
+        if let subscription = watch.subscription {
+            nextFlushToken += 1
+            reviewed = await sendMarker(id, token: nextFlushToken, subscription: subscription,
+                                        wait: min(pending.deadline - .now, timing.flushWait))
+        }
+        // Recorded meanwhile: this capture records after the checkpoint.
+        guard let current = watches[id]?.checkpoint, current.token == pending.token else { return [] }
+        guard reviewed != nil, current.marker != nil, !current.laterUnknown else { return later + deletions }
+        let caseSensitive = watch.folder.caseSensitive
+        let laterKeys = Array(current.later.keys)
+        for path in deletions {
+            guard let key = try? PathKey.key(for: path, caseSensitive: caseSensitive) else {
+                later.append(path)
+                continue
+            }
+            if laterKeys.contains(where: { $0 == key || $0.hasPrefix(key + "/") || key.hasPrefix($0 + "/") }) {
+                later.append(path)
+            }
+        }
+        return later
+    }
+
+    static func isEarlier(_ a: FileTime, than b: FileTime) -> Bool {
+        a.seconds < b.seconds || (a.seconds == b.seconds && a.nanoseconds < b.nanoseconds)
+    }
+
+    /// Waits until the folder is recorded through event `target`, starting a capture if nothing else
+    /// would, until `deadline`.
+    private func waitUntilRecorded(_ id: FolderID, through target: UInt64, deadline: ContinuousClock.Instant) async throws -> Bool {
+        guard let watch = watches[id] else { return false }
+        // The running capture, and the next one if the batch holds anything: it takes the batch as is.
+        let take = watch.batch.isEmpty ? (watch.capture == nil ? 0 : watch.takes) : watch.takes + 1
+        if watch.recordedThrough >= target && watch.recordedTakes >= take { return true }
+        if watch.capture == nil {
+            if watch.batch.isEmpty {
+                // Everything received is recorded.
+                watches[id]?.recordedThrough = watch.receivedThrough
+                return watch.receivedThrough >= target
+            }
+            startCapture(id)
+        }
+        let remaining = deadline - .now
+        guard remaining > .zero else { return false }
+        nextFlushToken += 1
+        let token = nextFlushToken
+        return try await withCheckedThrowingContinuation { continuation in
+            let timer = Task { [weak self] in
+                do { try await Task.sleep(for: remaining) } catch { return }  // cancelled: resolved
+                await self?.finishRecordWait(token, .success(false))
+            }
+            recordWaiters[token] = RecordWaiter(folder: id, through: target, take: take, continuation: continuation,
+                                                timer: timer)
+        }
+    }
+
+    private func finishRecordWait(_ token: UInt64, _ result: Result<Bool, any Error>) {
+        guard let waiter = recordWaiters.removeValue(forKey: token) else { return }
+        waiter.timer?.cancel()
+        waiter.continuation.resume(with: result)
+    }
+
+    /// Resolves the folder's record waiters that are satisfied, or all of them with `result`.
+    private func resolveRecordWaiters(_ id: FolderID, all result: Result<Bool, any Error>? = nil) {
+        let recorded = watches[id]?.recordedThrough ?? 0, recordedTakes = watches[id]?.recordedTakes ?? 0
+        for (token, waiter) in recordWaiters where waiter.folder == id {
+            if let result {
+                finishRecordWait(token, result)
+            } else if waiter.through <= recorded && waiter.take <= recordedTakes {
+                finishRecordWait(token, .success(true))
+            }
+        }
     }
 
     private func flushTimedOut(_ token: UInt64) {
         guard flushWaiters[token] != nil else { return }
         watcherLog.notice("a flush marker did not arrive in time; recording what has arrived")
-        finishFlush(token, complete: false)
+        finishFlush(token, eventID: nil)
     }
 
     /// Plans a restore (see `SnapshotStore.planRestore`), after recording the changes already made:
@@ -294,6 +685,8 @@ public actor Watcher {
     /// restore is recorded. If recording them fails, the plan is still made from the disk.
     public func planRestore(folder id: FolderID, scope: RestoreScope, at point: RestorePoint,
                             tier: LicenseTier) async throws -> RestorePlan {
+        let turn = watches[id] != nil ? await takeTurn(id, until: nil) : false
+        defer { if turn { endTurn(id) } }
         await flushBeforeRestore(id)
         return try await store.planRestore(folder: id, scope: scope, at: point, tier: tier)
     }
@@ -303,13 +696,26 @@ public actor Watcher {
     public func restore(_ plan: RestorePlan, confirmation: RestoreConfirmation, tier: LicenseTier) async throws
         -> RestoreReport
     {
-        await flushBeforeRestore(plan.folderID)
+        let id = plan.folderID
+        // A checkpoint asked for during the restore waits for it (or is recorded before it records).
+        let turn = watches[id] != nil ? await takeTurn(id, until: nil) : false
+        defer { if turn { endTurn(id) } }
+        await flushBeforeRestore(id)
         return try await store.restore(plan, confirmation: confirmation, tier: tier)
     }
 
+    /// Replaces the folder's ignore rules (`SnapshotStore.setIgnoreRules`). Paths they newly include
+    /// are copied then: never between a checkpoint's start and its recording.
+    public func setIgnoreRules(_ text: String, folder id: FolderID) async throws -> CaptureResult? {
+        let turn = watches[id] != nil ? await takeTurn(id, until: nil) : false
+        defer { if turn { endTurn(id) } }
+        return try await store.setIgnoreRules(text, folder: id)
+    }
+
     private func flushBeforeRestore(_ id: FolderID) async {
+        guard watches[id] != nil else { return }
         do {
-            try await flush(folder: id)
+            _ = try await flushNow(id, markerWait: nil, deadline: nil)
         } catch {
             watcherRestoreLog.error("recording changes before a restore failed: \(String(describing: error), privacy: .private)")
         }
@@ -317,10 +723,10 @@ public actor Watcher {
 
     /// Ends a flush's wait: its marker arrived (`complete`), or it timed out, could not be made, or
     /// the stream stopped.
-    private func finishFlush(_ token: UInt64, complete: Bool) {
+    private func finishFlush(_ token: UInt64, eventID: UInt64?) {
         guard let waiter = flushWaiters.removeValue(forKey: token) else { return }
         waiter.timer?.cancel()
-        waiter.continuation.resume(returning: complete)
+        waiter.continuation.resume(returning: eventID)
     }
 
     public func status(of folder: FolderID) -> Status? {
@@ -422,7 +828,8 @@ public actor Watcher {
 
     private func stopWatching(_ id: FolderID) {
         guard let watch = watches[id] else { return }
-        for (token, waiter) in flushWaiters where waiter.folder == id { finishFlush(token, complete: false) }
+        for (token, waiter) in flushWaiters where waiter.folder == id { finishFlush(token, eventID: nil) }
+        resolveRecordWaiters(id, all: .success(false))
         watch.subscription?.cancel()
         watch.pump?.cancel()
         watch.timer?.cancel()
@@ -434,10 +841,23 @@ public actor Watcher {
     private func received(_ delivery: FileEventDelivery, folder id: FolderID) {
         switch delivery {
         case .events(let events):
-            watches[id]?.batch.add(events, at: .now)
-            scheduleFlush(id)
-        case .flushed(let token):
-            finishFlush(token, complete: true)
+            if watches[id]?.checkpoint != nil { return withhold(events, folder: id) }
+            add(events, to: id)
+        case .flushed(let token, let eventID):
+            if let pending = watches[id]?.checkpoint {
+                // Events after the checkpoint's marker are held aside: they are not received yet.
+                if pending.token == token {
+                    checkpointMarkerArrived(id, eventID)
+                } else {
+                    watches[id]?.checkpoint?.lastMarker = max(pending.lastMarker, eventID)
+                }
+            } else if let watch = watches[id] {
+                let received = max(watch.receivedThrough, eventID)
+                watches[id]?.receivedThrough = received
+                // Nothing waiting to be recorded: the folder is recorded through the marker.
+                if watch.batch.isEmpty && watch.capture == nil { watches[id]?.recordedThrough = received }
+            }
+            finishFlush(token, eventID: eventID)
         }
     }
 
@@ -495,25 +915,62 @@ public actor Watcher {
 
     // MARK: Recording
 
+    private func add(_ events: [FileEvent], to id: FolderID) {
+        if let newest = events.map(\.id).max(), newest > (watches[id]?.receivedThrough ?? 0) {
+            watches[id]?.receivedThrough = newest
+        }
+        watches[id]?.batch.add(events, at: .now)
+        scheduleFlush(id)
+    }
+
     @discardableResult
     private func startCapture(_ id: FolderID) -> Task<Void, Never>? {
         guard var watch = watches[id], watch.capture == nil else { return watches[id]?.capture }
         watch.timer?.cancel()
         let flush = watch.batch.take()
-        let task = Task { await self.record(flush, folder: id) }
+        watch.captureThrough = watch.receivedThrough
+        watch.takes += 1
+        watch.runningFlush = flush
+        // Every capture is reviewed: one that started before a checkpoint may end after it.
+        let review = CaptureReview(held: Array((watch.checkpoint?.heldBack ?? [:]).values)) { [weak self] entries in
+            await self?.review(id, entries: entries) ?? []
+        }
+        let task = Task { await self.record(flush, folder: id, review: review) }
         watch.capture = task
         watches[id] = watch
         return task
     }
 
-    private func record(_ flush: WatchFlush, folder id: FolderID) async {
+    private func record(_ flush: WatchFlush, folder id: FolderID, review: CaptureReview) async {
+        let recorded: Bool
         do {
-            try await perform(flush, folder: id)
+            recorded = try await perform(flush, folder: id, review: review)
             watches[id]?.failures = 0
             if case .failing = watches[id]?.status.state { watches[id]?.status.state = .watching }
+        } catch let heldBack as CaptureHeldBack {
+            // It read changes made after a pending checkpoint's marker: made again without them.
+            watches[id]?.batch.restore(flush, at: .now)
+            watches[id]?.capture = nil
+            watches[id]?.runningFlush = nil
+            if var pending = watches[id]?.checkpoint, let watch = watches[id] {
+                for path in heldBack.paths where !path.isEmpty {
+                    if let key = try? PathKey.key(for: path, caseSensitive: watch.folder.caseSensitive) {
+                        pending.heldBack[key] = path
+                    }
+                }
+                watches[id]?.checkpoint = pending
+                if recordWaiters.values.contains(where: { $0.folder == id }) {
+                    startCapture(id)
+                    return
+                }
+            }
+            scheduleFlush(id)
+            return
         } catch SnapshotStore.Problem.folderMissing, SnapshotStore.Problem.folderNotOnStoreVolume {
             watches[id]?.batch.restore(flush, at: .now)
             watches[id]?.capture = nil
+            watches[id]?.runningFlush = nil
+            resolveRecordWaiters(id, all: .success(false))
             await markMissing(id)
             return
         } catch {
@@ -524,14 +981,18 @@ public actor Watcher {
                let path = watches[id]?.folder.path, (try? await FolderAccess.canRead(path)) == false {
                 watches[id]?.batch.restore(flush, at: .now)
                 watches[id]?.capture = nil
+                watches[id]?.runningFlush = nil
+                resolveRecordWaiters(id, all: .success(false))
                 await markAccessDenied(id)
                 return
             }
             watches[id]?.batch.restore(flush, at: .now)
             watches[id]?.status.state = .failing(String(describing: error))
+            resolveRecordWaiters(id, all: .failure(WatchFailure(reason: String(describing: error))))
             let failures = (watches[id]?.failures ?? 0) + 1
             watches[id]?.failures = failures
             watches[id]?.capture = nil
+            watches[id]?.runningFlush = nil
             let delay = timing.retryDelays.isEmpty ? .seconds(300) : timing.retryDelays[min(failures, timing.retryDelays.count) - 1]
             watches[id]?.timer = Task { [weak self] in
                 try? await Task.sleep(for: delay)
@@ -540,42 +1001,70 @@ public actor Watcher {
             }
             return
         }
+        guard recorded else {
+            // The folder is gone or was replaced: flushes waiting for it are not complete.
+            watches[id]?.capture = nil
+            watches[id]?.runningFlush = nil
+            resolveRecordWaiters(id, all: .success(false))
+            scheduleFlush(id)
+            return
+        }
+        if let watch = watches[id] {
+            var through = max(watch.recordedThrough, watch.captureThrough)
+            // Nothing arrived while it ran (markers do not fill the batch): recorded through them too.
+            if watch.batch.isEmpty { through = max(through, watch.receivedThrough) }
+            watches[id]?.recordedThrough = through
+            watches[id]?.recordedTakes = watch.takes
+        }
         watches[id]?.capture = nil
-        scheduleFlush(id)
+        watches[id]?.runningFlush = nil
+        resolveRecordWaiters(id)
+        // A flush still waits for changes in the batch: record them now, not after the quiet time.
+        if recordWaiters.values.contains(where: { $0.folder == id }), watches[id]?.batch.isEmpty == false {
+            startCapture(id)
+        } else {
+            scheduleFlush(id)
+        }
     }
 
-    private func perform(_ flush: WatchFlush, folder id: FolderID) async throws {
-        guard let folder = watches[id]?.folder else { return }
+    /// Records `flush`; returns false if nothing was recorded because the folder itself is gone or
+    /// was replaced.
+    private func perform(_ flush: WatchFlush, folder id: FolderID, review: CaptureReview) async throws -> Bool {
+        // With paths held back, the saved event ID would pass over their changes: kept as it was, so
+        // a restart before they are recorded finds them again.
+        let eventID = review.held.isEmpty ? flush.eventID : nil
+        guard let folder = watches[id]?.folder else { return false }
         if flush.rootChanged {
             switch try await rootState(of: folder) {
             case .present: break
             case .missing:
                 watches[id]?.batch.restore(WatchFlush(fullRescan: flush.fullRescan, eventID: flush.eventID), at: .now)
                 await markMissing(id)
-                return
+                return false
             case .replaced:
                 await markReplaced(id)
-                return
+                return false
             }
         }
         if let reason = flush.fullRescan {
             watcherLog.notice("rescanning a watched folder: \(reason, privacy: .public)")
             let uuid = source.deviceUUID(of: folder.path)
             let baseline = watches[id]?.needsBaseline == true
-            _ = try await store.rescan(folder: id, eventID: flush.eventID, deviceUUID: uuid,
-                                       trigger: baseline ? .baseline : .rescan)
+            _ = try await store.rescan(folder: id, eventID: eventID, deviceUUID: uuid,
+                                       trigger: baseline ? .baseline : .rescan, review: review)
             watches[id]?.needsBaseline = false
             watches[id]?.folder.deviceUUID = uuid
             watches[id]?.status.fullRescans += 1
         } else if !flush.paths.isEmpty {
             hooks.beforeCapture?(flush.paths)
             _ = try await store.capture(folder: id, paths: flush.paths, trigger: flush.replayed ? .rescan : .change,
-                                        eventID: flush.eventID)
+                                        eventID: eventID, review: review)
             watches[id]?.status.captures += 1
-        } else if let eventID = flush.eventID {
+        } else if let eventID {
             try await journal.setEventState(folder: id, lastEventID: eventID, deviceUUID: folder.deviceUUID)
         }
-        if let eventID = flush.eventID { watches[id]?.folder.lastEventID = eventID }
+        if let eventID { watches[id]?.folder.lastEventID = eventID }
+        return true
     }
 
     // MARK: The folder itself
@@ -649,7 +1138,8 @@ public actor Watcher {
     }
 
     private func stopStream(_ id: FolderID) {
-        for (token, waiter) in flushWaiters where waiter.folder == id { finishFlush(token, complete: false) }
+        for (token, waiter) in flushWaiters where waiter.folder == id { finishFlush(token, eventID: nil) }
+        resolveRecordWaiters(id, all: .success(false))
         watches[id]?.subscription?.cancel()
         watches[id]?.subscription = nil
         watches[id]?.pump?.cancel()

@@ -113,6 +113,10 @@ public struct Snapshot: Sendable, Equatable {
     public var agent: String?
     /// A checkpoint recorded without waiting for every change made just before it (see `v2`).
     public var approximate = false
+    /// A checkpoint's paths (each with everything below it) shown at their newest version recorded
+    /// before it, not at their state at its marker: they changed after the marker before they could
+    /// be copied, or were not recorded in time. Never includes a change made after the marker.
+    public var approximatePaths: [String] = []
 }
 
 /// A checkpoint the hook could not deliver, recorded later from its spool as a label on the newest
@@ -198,10 +202,14 @@ public struct SnapshotDraft: Sendable, Equatable {
     public var finishesRestore: String?
     /// See `Snapshot.approximate`.
     public var approximate: Bool
+    /// See `Snapshot.approximatePaths`.
+    public var approximatePaths: [String]
     public init(uuid: String = UUID().uuidString, folderID: FolderID?, trigger: SnapshotTrigger,
                 label: String? = nil, sessionID: String? = nil, agent: String? = nil, entries: [EntryDraft],
-                lastEventID: UInt64? = nil, finishesRestore: String? = nil, approximate: Bool = false) {
+                lastEventID: UInt64? = nil, finishesRestore: String? = nil, approximate: Bool = false,
+                approximatePaths: [String] = []) {
         self.approximate = approximate
+        self.approximatePaths = approximatePaths
         self.lastEventID = lastEventID
         self.finishesRestore = finishesRestore
         self.uuid = uuid
@@ -303,6 +311,9 @@ extension Snapshot: FetchableRecord {
         sessionID = row["session_id"]
         agent = row["agent"]
         approximate = row["approximate"]
+        if let json: String = row["approximate_paths"] {
+            approximatePaths = try JSONDecoder().decode([String].self, from: Data(json.utf8))
+        }
     }
 }
 

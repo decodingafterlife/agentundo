@@ -88,6 +88,20 @@ enum Format {
         return left.count < right.count
     }
 
+    /// What an approximate checkpoint's note says, and the paths it shows at an older version
+    /// (relative to the folder, at most `limit`).
+    static func approximateNote(_ paths: [String]?, limit: Int = 10) -> [String] {
+        guard let paths, !paths.isEmpty else {
+            return ["(approximate: changes from its last moments may be in the next snapshot)"]
+        }
+        var lines = ["(approximate: \(plural(paths.count, "path")) changed after it before they could be copied, or were "
+                     + "not recorded in time; shown at their last version before it:"]
+        lines += paths.prefix(limit).map { "  " + shellWord($0, home: "/") }
+        if paths.count > limit { lines.append("  and \(count(paths.count - limit)) more") }
+        lines[lines.count - 1] += ")"
+        return lines
+    }
+
     static func shellWord(_ path: String, home: String) -> String {
         let safe = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/._-+,@%=:")
         if path.hasPrefix(home + "/"), path.dropFirst(home.count + 1).allSatisfy(safe.contains) {
