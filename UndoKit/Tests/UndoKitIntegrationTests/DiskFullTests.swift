@@ -28,14 +28,12 @@ private func fillVolume(in directory: String) async throws -> String {
     return path
 }
 
-/// Shortens the filler by `bytes`, giving that much space back.
-private func release(_ bytes: Int64, of filler: String) async throws {
-    try await offPool {
-        var info = stat()
-        guard stat(filler, &info) == 0, truncate(filler, max(0, info.st_size - bytes)) == 0 else {
-            throw ScenarioFailure("truncate filler: \(String(cString: strerror(errno)))")
-        }
-    }
+/// Writes a file of `bytes` (deleted later to give that much space back: on a full volume a
+/// truncate can fail with ENOSPC, a deletion has not).
+private func reserve(_ bytes: Int, in directory: String) async throws -> String {
+    let path = directory + "/reserve"
+    try await offPool { try Data(repeating: 0x5A, count: bytes).write(to: URL(fileURLWithPath: path)) }
+    return path
 }
 
 private func setAttribute(_ path: String, _ name: String, _ value: String) throws {
@@ -109,8 +107,9 @@ struct DiskFullTests {
         #expect(try await journal.alerts(.diskLow).isEmpty, "over the 20 MB threshold")
         // Low before full (the usual way): the real free space is measured and the alert recorded.
         let fillerFolder = try scenario.volume.makeScratchDirectory(named: "filler").path
+        let reserved = try await reserve(8 * 1_048_576, in: fillerFolder)
         let filler = try await fillVolume(in: fillerFolder)
-        try await release(8 * 1_048_576, of: filler)
+        try await offPool { guard unlink(reserved) == 0 else { throw ScenarioFailure("unlink reserve") } }
         await scenario.engine.runTick()
         let low = try #require(try await journal.alerts(.diskLow).first, "disk_low under the threshold")
         let lowFree = low.details["free_bytes"] as? Int64 ?? .max
