@@ -103,34 +103,50 @@ struct AgentXPCTests {
         }
     }
 
+    /// How long awaiting a plain 200 ms Dispatch timer takes right now. Resuming after any wait needs
+    /// a cooperative thread, and when the run starts every test starts at once: on CI's 3-core
+    /// runners the synchronous ones hold the threads, and resuming waited 0.3-0.6 s (macos-15,
+    /// xcode-27). A client's deadline is measured against this control taken beside it, so the
+    /// check measures the client, not the test run's load.
+    private static func timerControl(_ clock: ContinuousClock) async -> Duration {
+        let start = clock.now
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(200)) { continuation.resume() }
+        }
+        return clock.now - start
+    }
+
     @Test("a silent agent times out within the deadline")
     func silentAgentTimesOut() async {
         let server = TestListener(exporting: SilentService())
         let client = AgentClient(endpoint: server.listener.endpoint)
         let clock = ContinuousClock()
         // Timed: measured while no heavy test section runs beside it.
-        let elapsed = await ExclusiveTestWork.run {
+        let (elapsed, control) = await ExclusiveTestWork.run {
+            async let control = Self.timerControl(clock)
             let start = clock.now
             await #expect(throws: AgentCallError.timedOut) {
                 _ = try await client.ping(timeout: .milliseconds(200))
             }
-            return clock.now - start
+            return (clock.now - start, await control)
         }
-        #expect(elapsed < .milliseconds(400))
+        #expect(elapsed >= .milliseconds(200), "returned before its deadline")
+        #expect(elapsed < control + .milliseconds(200), "a 200 ms timer took \(control) beside it")
     }
 
     @Test("an unregistered Mach service fails fast")
     func missingServiceFailsFast() async {
         let client = AgentClient(machServiceName: "io.github.decodingafterlife.agentundo.tests.missing")
         let clock = ContinuousClock()
-        let elapsed = await ExclusiveTestWork.run {
+        let (elapsed, control) = await ExclusiveTestWork.run {
+            async let control = Self.timerControl(clock)
             let start = clock.now
             await #expect(throws: AgentCallError.self) {
                 _ = try await client.ping(timeout: .milliseconds(200))
             }
-            return clock.now - start
+            return (clock.now - start, await control)
         }
-        #expect(elapsed < .milliseconds(400))
+        #expect(elapsed < control + .milliseconds(200), "a 200 ms timer took \(control) beside it")
     }
 }
 
