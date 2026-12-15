@@ -539,6 +539,80 @@ struct ScriptedWatcherTests {
         }
     }
 
+    @Test("a folder replaced by a file before a checkpoint's marker, whose copy's own clone event arrives after it: the folder's deletions are in the checkpoint, which is complete",
+          .safety("M80"))
+    func folderReplacedBeforeTheMarker() async throws {
+        let gate = CloneGate("dir", armed: false)
+        let late = Locked<(@Sendable () -> Void)?>(nil)
+        let hooks = StoreTestHooks(cloneError: { path in gate.pass(path); return nil },
+                                   afterCopy: { _ in late.value?(); late.value = nil })
+        try await StoreFixture.with(hooks: hooks, files: ["dir/a.txt": "a", "dir/b.txt": "b"]) { fixture in
+            let source = ScriptedEventSource()
+            let watcher = Watcher(store: fixture.store, source: source, timing: Self.eagerTiming)
+            let (folder, _) = try await watcher.watch(fixture.watched)
+            gate.arm()
+
+            try removeTree(fixture.path("dir"))
+            try fixture.write("dir", "now a file")
+            source.send([.itemRemoved, .itemCreated, .itemIsFile, .itemIsDir], folder: folder.path, ["dir", "dir/a.txt", "dir/b.txt"])
+            try await gate.waitUntilEntered()
+            let checkpoint = Task {
+                try await watcher.checkpoint(folder: folder.id, label: "before", sessionID: "s", agent: "claude-code",
+                                             markerWait: HookTiming.markerWait, deadline: HookTiming.checkpointDeadline)
+            }
+            try await Task.sleep(for: .milliseconds(200))  // its marker has come
+            // As FSEvents reports our own clone of the new file: an event on "dir" after the marker.
+            late.value = { source.send([FileEventFlags(rawValue: 0x0040_0000) /* ItemCloned */, .itemIsFile], folder: folder.path, ["dir"]) }
+            gate.release()
+            let snapshot = try await checkpoint.value
+            #expect(!snapshot.approximate, "\(snapshot)")
+            await watcher.stop()
+
+            try fixture.write("dir", "later")
+            try await fixture.restore(folder.id, to: .snapshot(snapshot.id))
+            #expect(try contents(fixture.path("dir")) == "now a file")
+        }
+    }
+
+    @Test("a folder renamed away after a checkpoint's marker, found gone by a running capture before its event arrives: neither it nor anything in it is deleted in the checkpoint",
+          .safety("M80"))
+    func folderRenamedAfterTheMarker() async throws {
+        let gate = CloneGate("0.txt", armed: false)
+        let late = Locked<(@Sendable () -> Void)?>(nil)
+        let hooks = StoreTestHooks(cloneError: { path in gate.pass(path); return nil },
+                                   afterCopy: { _ in late.value?(); late.value = nil })
+        try await StoreFixture.with(hooks: hooks, files: ["dir/a.txt": "a", "0.txt": "x1"]) { fixture in
+            let source = ScriptedEventSource()
+            let watcher = Watcher(store: fixture.store, source: source, timing: Self.eagerTiming)
+            let (folder, _) = try await watcher.watch(fixture.watched)
+            gate.arm()
+
+            try fixture.write("0.txt", "x2")
+            // The capture covers the whole folder; it copies 0.txt, then walks dir (by then gone).
+            source.send([.mustScanSubDirs], folder: folder.path, [""])
+            try await gate.waitUntilEntered()
+            let checkpoint = Task {
+                try await watcher.checkpoint(folder: folder.id, label: "before", sessionID: "s", agent: "claude-code",
+                                             markerWait: HookTiming.markerWait, deadline: HookTiming.checkpointDeadline)
+            }
+            try await Task.sleep(for: .milliseconds(200))  // its marker has come
+            guard rename(fixture.path("dir"), fixture.path("moved")) == 0 else { throw POSIXError(.EIO) }
+            // Its events (on the folder only, as for a rename) arrive once the copy is done.
+            late.value = { source.send([.itemRenamed, .itemIsDir], folder: folder.path, ["dir", "moved"]) }
+            gate.release()
+            let snapshot = try await checkpoint.value
+            // Both ends of the rename are after the marker: listed, shown as they were before.
+            #expect(snapshot.approximate && snapshot.approximatePaths == ["dir", "moved"], "\(snapshot)")
+            try await watcher.flush(folder: folder.id)
+            await watcher.stop()
+
+            try await fixture.restore(folder.id, to: .snapshot(snapshot.id))
+            #expect(!FileManager.default.fileExists(atPath: fixture.path("moved")))
+            #expect(try contents(fixture.path("0.txt")) == "x2")
+            #expect(try contents(fixture.path("dir/a.txt")) == "a")
+        }
+    }
+
     @Test("a capture that fails keeps its changes and is retried until it succeeds", .safety("M18"))
     func retry() async throws {
         let failing = Switch()

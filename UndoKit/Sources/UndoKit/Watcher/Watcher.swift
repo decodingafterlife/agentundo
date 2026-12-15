@@ -642,16 +642,18 @@ public actor Watcher {
         // Recorded meanwhile: this capture records after the checkpoint.
         guard let current = watches[id]?.checkpoint, current.token == pending.token else { return [] }
         guard reviewed != nil, current.marker != nil, !current.laterUnknown else { return later + deletions }
+        // An item deleted after the marker has an event of its own (or one below it, for a folder).
+        // An event on a folder above it says only that the folder changed: if the folder itself
+        // changed after the marker it is held back, and with it everything below it. Not when only
+        // our own clone of a file now at that path sent it.
         let caseSensitive = watch.folder.caseSensitive
-        let laterKeys = Array(current.later.keys)
+        let laterKeys = current.later.keys
         for path in deletions {
             guard let key = try? PathKey.key(for: path, caseSensitive: caseSensitive) else {
                 later.append(path)
                 continue
             }
-            if laterKeys.contains(where: { $0 == key || $0.hasPrefix(key + "/") || key.hasPrefix($0 + "/") }) {
-                later.append(path)
-            }
+            if laterKeys.contains(where: { $0 == key || $0.hasPrefix(key + "/") }) { later.append(path) }
         }
         return later
     }
