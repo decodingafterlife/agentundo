@@ -71,7 +71,7 @@ that feature; the check prints these, and a release build fails while any remain
 | M09 | `MustScanSubDirs` on a subfolder | That subtree captured; nothing else |
 | M10 | One edit on a live FSEvents stream (rule 9) | Exactly one snapshot; the events of our own clones record nothing more over the next 5 s; no rescan, bounded captures |
 | M11 | Coalesced or reordered events (create + rename + edit + delete in one event per path) | History equals the disk afterwards; renames paired by inode |
-| M12 | Rename (file, folder of 200 files, rename plus edit) | Deletion with `moved_to`, new entry with `moved_from` and its own new clone |
+| M12 | Rename (file, folder of 200 files, rename plus edit), including a folder renamed or moved elsewhere in the tree while a capture of paths inside it runs | Deletion with `moved_to`, new entry with `moved_from` and its own new clone. A capture that finds a folder above its paths gone records no deletions for it: it captures again from the deepest folder still there, then from the whole folder if paths are still deleted without a new name, so the renames pair; a widened capture during a pending checkpoint still keeps changes after its marker out of it |
 | M13 | Look-alikes that are not renames: identical twin files (one renamed, one deleted), halves in different captures, swaps, editor saves, several new hard links, rename to an ignored name | Never paired wrongly; twin pairing follows the inode |
 | M14 | Case-only rename, or an event path in another Unicode form | Recorded with the exact on-disk bytes, one path, no deletion |
 | M15 | Changes made while the agent was stopped (volume with FSEvents history) | Replayed from the saved event ID and recorded once, trigger `rescan`; no full rescan |

@@ -502,6 +502,67 @@ struct ScriptedWatcherTests {
         }
     }
 
+    @Test("a capture widened because its folder was renamed after a checkpoint's marker keeps every change after the marker out of the checkpoint; the renames are recorded after it",
+          .safety("M80", "M12"))
+    func widenedCaptureDuringACheckpoint() async throws {
+        let gate = CloneGate("lib/a.txt", armed: false)
+        let late = Locked<(@Sendable () -> Void)?>(nil)
+        let hooks = StoreTestHooks(cloneError: { path in gate.pass(path); return nil },
+                                   afterCopy: { _ in late.value?(); late.value = nil })
+        try await StoreFixture.with(hooks: hooks, files: ["lib/a.txt": "a1", "lib/b.txt": "b1", "other.txt": "o1"]) { fixture in
+            let source = ScriptedEventSource()
+            let watcher = Watcher(store: fixture.store, source: source, timing: Self.eagerTiming)
+            let (folder, _) = try await watcher.watch(fixture.watched)
+            gate.arm()
+
+            try fixture.write("lib/a.txt", "a2")
+            try fixture.write("lib/b.txt", "b2")
+            source.send([.itemModified, .itemIsFile], folder: folder.path, ["lib/a.txt", "lib/b.txt"])
+            try await gate.waitUntilEntered()  // copying lib/a.txt; lib/b.txt is next
+            let checkpoint = Task {
+                try await watcher.checkpoint(folder: folder.id, label: "before", sessionID: "s", agent: "claude-code",
+                                             markerWait: HookTiming.markerWait, deadline: HookTiming.checkpointDeadline)
+            }
+            try await Task.sleep(for: .milliseconds(200))  // its marker has come
+            // After the marker: lib is renamed (the capture finds it gone at lib/b.txt and widens to
+            // the whole folder) and other.txt changes; their events arrive while it copies.
+            var info = stat()
+            #expect(stat(fixture.path("lib"), &info) == 0)
+            #expect(rename(fixture.path("lib"), fixture.path("src")) == 0)
+            try fixture.write("other.txt", "o2")
+            let inode = UInt64(info.st_ino)
+            late.value = {
+                source.send([.itemRenamed, .itemIsDir], folder: folder.path, ["lib"], inode: inode)
+                source.send([.itemRenamed, .itemIsDir], folder: folder.path, ["src"], inode: inode)
+                source.send([.itemModified, .itemIsFile], folder: folder.path, ["other.txt"])
+            }
+            gate.release()
+            let snapshot = try await checkpoint.value
+            #expect(snapshot.approximate && snapshot.approximatePaths.contains("other.txt"), "\(snapshot)")
+            try await watcher.flush(folder: folder.id)
+            await watcher.stop()
+
+            // Every change after the marker came after the checkpoint.
+            let state = try await fixture.tree(folder.id, at: snapshot)
+            #expect(!state.keys.contains { $0 == "src" || $0.hasPrefix("src/") }, "\(state.keys.sorted())")
+            for path in ["lib/a.txt", "lib/b.txt", "other.txt"] {
+                #expect(state[path].map { $0.kind != .deleted } == true, "\(path)")
+            }
+            // Recorded after it: the renames, paired, and other.txt's change.
+            for name in ["a.txt", "b.txt"] {
+                let newest = try #require(try await fixture.journal.history(of: "src/" + name).last)
+                #expect(newest.movedFrom == "lib/" + name && newest.snapshotID > snapshot.id)
+            }
+            #expect(try await fixture.journal.history(of: "other.txt").last.map { $0.snapshotID > snapshot.id } == true)
+
+            try await fixture.restore(folder.id, to: .snapshot(snapshot.id))
+            #expect(try contents(fixture.path("other.txt")) == "o1")  // never o2
+            #expect(try contents(fixture.path("lib/b.txt")).hasPrefix("b"))
+            #expect(["a1", "a2"].contains(try contents(fixture.path("lib/a.txt"))))  // a version before the marker
+            #expect(!FileManager.default.fileExists(atPath: fixture.path("src")))
+        }
+    }
+
     @Test("a deletion made after a checkpoint's marker that a running capture finds before its event arrives is not in the checkpoint",
           .safety("M80"))
     func deletionAfterTheMarkerFoundByARunningCapture() async throws {

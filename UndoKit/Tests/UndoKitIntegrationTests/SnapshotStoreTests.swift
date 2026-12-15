@@ -215,14 +215,16 @@ struct SnapshotStoreTests {
             #expect(try fixture.partialDirectories().isEmpty)
             #expect(try await fixture.journal.pendingSnapshots().isEmpty)
 
-            // A folder replaced by a file: what was below it is gone.
+            // A folder replaced by a file: what was below it is gone. The folder above the path is
+            // not a folder any more, so the capture widens and records the file in its place too.
             try FileManager.default.createDirectory(atPath: fixture.path("d2/sub"), withIntermediateDirectories: true)
             try fixture.write("d2/sub/f.txt", "f")
             _ = try await fixture.store.capture(folder: folder.id, paths: ["d2"])
             try FileManager.default.removeItem(atPath: fixture.path("d2"))
             try fixture.write("d2", "now a file")
             let replaced = try #require(try await fixture.store.capture(folder: folder.id, paths: ["d2/sub/f.txt"]).snapshot)
-            #expect(try await fixture.entries(in: replaced).mapValues(\.kind) == ["d2/sub/f.txt": .deleted])
+            #expect(try await fixture.entries(in: replaced).mapValues(\.kind)
+                    == ["d2": .file, "d2/sub": .deleted, "d2/sub/f.txt": .deleted])
 
             await #expect(throws: Journal.Problem.self) {
                 try await fixture.store.capture(folder: folder.id, paths: ["../outside"])
@@ -559,6 +561,66 @@ struct SnapshotStoreTests {
             print("10,000-file baseline: \(elapsed)")
             #expect(elapsed < .seconds(3 * timingSlack), "baseline took \(elapsed)")
         } }
+    }
+
+    /// A capture of paths inside a folder that is renamed while it runs (the nightly mass rename on a
+    /// slow runner: a capture of 10,000 paths under `lib`, started by our own clones' events, found
+    /// `lib` renamed to `src`): the folder's new name is not among its paths.
+    @Test("a capture of paths in a folder renamed under it widens, and records the folder's files as renamed, not deleted and created",
+          .safety("M12"))
+    func folderRenamedUnderACapture() async throws {
+        let files = Dictionary(uniqueKeysWithValues: (0..<40).map { ("lib/d\($0 % 4)/m\($0).ts", "m\($0)") })
+        try await StoreFixture.with(files: files.merging(["top.txt": "t"]) { a, _ in a }) { fixture in
+            let (folder, _) = try await fixture.store.watch(fixture.watched)
+            #expect(rename(fixture.path("lib"), fixture.path("src")) == 0)
+            // Only paths under the old name, as a batch taken before the rename would have.
+            let result = try await fixture.store.capture(folder: folder.id, paths: ["lib/d0/m0.ts", "lib/d1/m5.ts"])
+            #expect(result.renames == files.count + 5, "\(result.renames) renames")  // files, d0-d3, lib
+            for path in files.keys {
+                let renamed = "src" + path.dropFirst(3)
+                let newest = try #require(try await fixture.journal.history(of: renamed).last, "\(renamed)")
+                #expect(newest.movedFrom == path, "\(renamed)")
+                #expect(try await fixture.journal.history(of: path).last?.movedTo == renamed, "\(path)")
+            }
+            #expect(try await fixture.journal.history(of: "top.txt").count == 1)  // unchanged, not recorded again
+            try await expectHistoryMatchesDisk(journal: fixture.journal, folder: folder.id, watched: fixture.watched,
+                                               layout: fixture.layout)
+        }
+    }
+
+    @Test("a folder moved deep into another part of the tree under a capture: widening reaches the watched folder and still pairs the renames",
+          .safety("M12"))
+    func folderMovedDeepUnderACapture() async throws {
+        let files = Dictionary(uniqueKeysWithValues: (0..<20).map { ("a/b/c/lib/f\($0).txt", "f\($0)") })
+        try await StoreFixture.with(files: files.merging(["x/y/z/keep.txt": "k"]) { a, _ in a }) { fixture in
+            let (folder, _) = try await fixture.store.watch(fixture.watched)
+            #expect(rename(fixture.path("a/b/c/lib"), fixture.path("x/y/z/lib")) == 0)
+            let result = try await fixture.store.capture(folder: folder.id, paths: ["a/b/c/lib/f3.txt"])
+            #expect(result.renames == files.count + 1)
+            for path in files.keys {
+                let moved = "x/y/z/lib/" + path.split(separator: "/").last!
+                #expect(try await fixture.journal.history(of: moved).last?.movedFrom == path, "\(moved)")
+            }
+            #expect(try await fixture.journal.history(of: "x/y/z/lib").last?.movedFrom == "a/b/c/lib")
+            try await expectHistoryMatchesDisk(journal: fixture.journal, folder: folder.id, watched: fixture.watched,
+                                               layout: fixture.layout)
+        }
+    }
+
+    @Test("a folder deleted under a capture of paths in it: after widening, its files are recorded as deleted, with no new name")
+    func folderDeletedUnderACapture() async throws {
+        try await StoreFixture.with(files: ["a/lib/f1.txt": "1", "a/lib/f2.txt": "2", "a/keep.txt": "k"]) { fixture in
+            let (folder, _) = try await fixture.store.watch(fixture.watched)
+            try FileManager.default.removeItem(atPath: fixture.path("a/lib"))
+            let result = try await fixture.store.capture(folder: folder.id, paths: ["a/lib/f1.txt"])
+            #expect(result.renames == 0)
+            for path in ["a/lib/f1.txt", "a/lib/f2.txt", "a/lib"] {
+                let newest = try #require(try await fixture.journal.history(of: path).last, "\(path)")
+                #expect(newest.kind == .deleted && newest.movedTo == nil, "\(path)")
+            }
+            try await expectHistoryMatchesDisk(journal: fixture.journal, folder: folder.id, watched: fixture.watched,
+                                               layout: fixture.layout)
+        }
     }
 }
 

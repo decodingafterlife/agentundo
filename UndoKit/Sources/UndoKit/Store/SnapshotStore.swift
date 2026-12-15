@@ -236,7 +236,8 @@ public actor SnapshotStore {
     func copyAndRecord(_ folder: Folder, scope: CaptureScope, rules: IgnoreRules, trigger: SnapshotTrigger,
                        label: String?, sessionID: String?, agent: String?, eventID: UInt64?,
                        recordEmpty: Bool = false, finishesRestore: String? = nil,
-                       progress: CopyProgress? = nil, review: CaptureReview? = nil) async throws
+                       progress: CopyProgress? = nil, review: CaptureReview? = nil,
+                       widening: Widening = Widening()) async throws
         -> CaptureResult
     {
         let roots: [String]? = if case .paths(let paths) = scope { paths } else { nil }
@@ -255,6 +256,13 @@ public actor SnapshotStore {
                 try await StoreFiles.perform { try Copier.runBlocking(job) }
             } onCancel: {
                 job.cancel.set()
+            }
+            if let wider = try widening.next(after: outcome, scope: scope, caseSensitive: folder.caseSensitive) {
+                try await discard(pending)
+                return try await copyAndRecord(
+                    folder, scope: wider.scope, rules: rules, trigger: trigger, label: label, sessionID: sessionID,
+                    agent: agent, eventID: eventID, recordEmpty: recordEmpty, finishesRestore: finishesRestore,
+                    progress: progress, review: review, widening: wider.widening)
             }
             guard !outcome.entries.isEmpty || recordEmpty else {
                 try await discard(pending)
@@ -290,6 +298,41 @@ public actor SnapshotStore {
             // Best effort: if this fails too, the pending row stays and the startup check finishes it.
             try? await discard(pending)
             throw error
+        }
+    }
+
+    /// A capture of some paths finds a folder above one of them gone: renamed or moved during the
+    /// capture (or deleted). Recording its paths as deleted would lose the rename: the new name's
+    /// event comes in a later capture, and renames are only paired within one. So the capture is made
+    /// again, wider: first from the deepest folder above it that is still there (a rename in place),
+    /// then, if paths of a vanished folder are still deleted without a new name (moved elsewhere in
+    /// the folder, or deleted), the whole folder. A folder vanishing again during the wider capture
+    /// widens it again; the whole folder is the end of it.
+    struct Widening: Sendable {
+        var vanished: Set<String> = []
+        var steps = 0
+
+        func next(after outcome: CopyOutcome, scope: CaptureScope, caseSensitive: Bool) throws
+            -> (scope: CaptureScope, widening: Widening)?
+        {
+            guard case .paths(let roots) = scope else { return nil }
+            var widening = self
+            widening.steps += 1
+            if !outcome.vanished.isEmpty {
+                widening.vanished.formUnion(outcome.vanished.map(\.key))
+                guard widening.steps < 3 else { return (.everything, widening) }
+                let existing = outcome.vanished.map(\.existing)
+                if existing.contains("") { return (.everything, widening) }
+                let wider = try SnapshotStore.outermost(roots + existing, caseSensitive: caseSensitive)
+                return (.paths(wider), widening)
+            }
+            // Wider already: paths of a vanished folder deleted without a new name in this scope.
+            let unpaired = outcome.entries.contains { draft in
+                guard draft.kind == .deleted, draft.movedTo == nil,
+                      let key = try? PathKey.key(for: draft.relativePath, caseSensitive: caseSensitive) else { return false }
+                return vanished.contains { key == $0 || key.hasPrefix($0 + "/") }
+            }
+            return unpaired ? (.everything, widening) : nil
         }
     }
 

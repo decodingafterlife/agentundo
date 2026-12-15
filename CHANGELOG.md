@@ -92,6 +92,10 @@
   commit, restore change or deletion in a baseline, capture, restore or cleanup (or at a random
   time), and every restart is audited: nothing half-made, every snapshot exactly the folder when it
   was taken, every copy present, nothing lost by a restore. Seeded steps on push, every step nightly.
+- A folder renamed or moved while a capture of paths inside it ran was recorded as its files
+  deleted and created again, not renamed (found by the nightly mass rename on a slow runner).
+  The capture now widens to the deepest folder still there, then to the whole folder, so the
+  renames pair.
 - One agent per data folder: the agent takes an exclusive lock in its data folder before it opens
   the history and holds it until it stops. A second agent opens nothing, reports "another
   AgentUndo agent is running" and retries until the first has stopped.

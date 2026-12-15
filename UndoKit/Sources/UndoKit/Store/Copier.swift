@@ -103,6 +103,17 @@ struct CopyOutcome: Sendable {
     var nestedMounts: [String] = []
     var skippedEngineData: [String] = []
     var metadataNotPreserved: [String] = []
+    /// Folders above requested paths that were gone during the walk (renamed or moved away, or
+    /// deleted): their paths' deletions were not recorded, since the folder's new place is
+    /// outside this capture. `existing` is the deepest folder above it that was still there.
+    var vanished: [VanishedFolder] = []
+}
+
+struct VanishedFolder: Sendable, Hashable {
+    /// Path key of the folder that was gone.
+    var key: String
+    /// Path (as on disk) of the deepest folder above it that was there; "" is the watched folder.
+    var existing: String
 }
 
 /// Copies part of a watched folder into a snapshot's `.partial` directory and describes it as entries.
@@ -346,18 +357,18 @@ final class Copier {
             keys.append(PathKey.componentKey(Substring(given), caseSensitive: job.rules.caseSensitive))
             if job.held.contains(keys.joined(separator: "/")) { return }  // held with everything below it
             guard let component = try Self.nameOnDisk(given, in: directoryFD, path: path) else {
-                recordDeletions(under: rootKey)  // gone
+                vanished(keys, below: parentPath)  // gone
                 return
             }
             parentPath = parentPath.isEmpty ? component : parentPath + "/" + component
             var info = stat()
             guard fstatat(directoryFD, component, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
                 guard errno == ENOENT || errno == ENOTDIR else { return }  // cannot tell: change nothing
-                recordDeletions(under: rootKey)
+                vanished(keys, below: parentPath)
                 return
             }
             guard info.st_mode & S_IFMT == S_IFDIR else {
-                recordDeletions(under: rootKey)  // a file or symlink now: nothing below it exists
+                vanished(keys, below: parentPath)  // a file or symlink now: the folder is elsewhere or gone
                 return
             }
             if job.rules.matches(keys: keys[...], isDirectory: true) || job.excluded.contains(FileIdentity(info))
@@ -366,7 +377,7 @@ final class Copier {
             }
             let next = openat(directoryFD, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             guard next >= 0 else {
-                if errno == ENOENT || errno == ENOTDIR || errno == ELOOP { recordDeletions(under: rootKey) }
+                if errno == ENOENT || errno == ENOTDIR || errno == ELOOP { vanished(keys, below: parentPath) }
                 return
             }
             close(directoryFD)
@@ -379,6 +390,13 @@ final class Copier {
             try visit(name, in: directoryFD, path: exactPath, keys: keys, destination: destination, recordAll: true)
         }
         recordDeletions(under: rootKey)
+    }
+
+    /// A folder above a requested path is gone. Its paths are not recorded as deleted here: it may
+    /// have been renamed or moved, and its new name is not in this capture, so the deletions could
+    /// not be paired with it as renames. The store captures again with a wider scope.
+    private func vanished(_ keys: [String], below existing: String) {
+        outcome.vanished.append(VanishedFolder(key: keys.joined(separator: "/"), existing: existing))
     }
 
     /// The name of the item `name` finds in the directory, as it is on disk: the volume may find it
