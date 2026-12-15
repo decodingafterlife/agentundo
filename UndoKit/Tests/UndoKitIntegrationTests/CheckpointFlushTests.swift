@@ -66,7 +66,8 @@ struct CheckpointFlushTests {
             let snapshots = try await fixture.journal.allSnapshots().count
             for round in 0..<100 {
                 #expect(try await watcher.flush(folder: folder.id), "round \(round)")
-                _ = try await fixture.store.checkpoint(folder: folder.id, label: nil, sessionID: nil, agent: "test")
+                let checkpoint = try await watcher.checkpoint(folder: folder.id, label: nil, sessionID: nil, agent: "test")
+                #expect(!checkpoint.approximate, "round \(round)")
             }
             // Late marker events (their removal) arrive too: give them time to be seen, then check again.
             try await Task.sleep(for: .milliseconds(300))

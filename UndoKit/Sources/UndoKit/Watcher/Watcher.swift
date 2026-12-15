@@ -68,6 +68,8 @@ public actor Watcher {
     private var failureHandler: (@Sendable (any Error) async -> Void)?
     private var nextFlushToken: UInt64 = 0
     private var flushWaiters: [UInt64: FlushWaiter] = [:]
+    /// Reviews waiting for a pending checkpoint's marker to be created, by its token.
+    private var startWaiters: [UInt64: [CheckedContinuation<Void, Never>]] = [:]
     private var recordWaiters: [UInt64: RecordWaiter] = [:]
     /// Folders with an operation running (see `takeTurn`), and those waiting for their turn.
     private var busyFolders = Set<FolderID>()
@@ -78,9 +80,10 @@ public actor Watcher {
         /// Its marker's flush token, and the marker's event ID once it has come.
         var token: UInt64
         var deadline: ContinuousClock.Instant
-        /// The time (the clock file change times use) just before its marker was made: an item whose
-        /// change time is not earlier may have changed after the marker.
-        var startedAt: FileTime
+        /// Its marker file's change time, from the file system's clock (the one watched items' change
+        /// times use): an item whose change time is not earlier may have changed after the marker.
+        /// Nil until the marker is created; zero if it could not be (then nothing counts as earlier).
+        var startedAt: FileTime?
         var marker: UInt64?
         /// Events received since it started that may be later than its marker: all of them until the
         /// marker comes, then those after it. They join the batch once it is recorded.
@@ -404,8 +407,10 @@ public actor Watcher {
             }
             flushWaiters[token] = FlushWaiter(folder: id, continuation: continuation, timer: timer)
             eventFlushQueue.async {
-                if !subscription.flushBlocking(token: token) {
-                    Task { await self.finishFlush(token, eventID: nil) }
+                let created = subscription.flushBlocking(token: token)
+                Task {
+                    await self.markerCreated(id, token: token, at: created ?? FileTime(seconds: 0, nanoseconds: 0))
+                    if created == nil { await self.finishFlush(token, eventID: nil) }
                 }
             }
         }
@@ -448,10 +453,8 @@ public actor Watcher {
         }
         nextFlushToken += 1
         let token = nextFlushToken
-        var now = timespec()
-        clock_gettime(CLOCK_REALTIME, &now)
         let receivedBefore = watch.receivedThrough
-        watches[id]?.checkpoint = PendingCheckpoint(token: token, deadline: deadline, startedAt: FileTime(now))
+        watches[id]?.checkpoint = PendingCheckpoint(token: token, deadline: deadline)
         do {
             let marker = await sendMarker(id, token: token, subscription: subscription,
                                           wait: min(deadline - .now, markerWait ?? timing.flushWait))
@@ -482,8 +485,36 @@ public actor Watcher {
     }
 
     /// Ends a pending checkpoint: what it held back goes into the batch, to be recorded after it.
+    /// A marker file was created (or could not be: time zero). Gives a pending checkpoint whose
+    /// marker it is its start time, and lets the reviews waiting for it go on.
+    private func markerCreated(_ id: FolderID, token: UInt64, at time: FileTime) {
+        if var pending = watches[id]?.checkpoint, pending.token == token, pending.startedAt == nil {
+            pending.startedAt = time
+            watches[id]?.checkpoint = pending
+        }
+        // Resumed whatever happened meanwhile (stopped watching, recorded): they check again.
+        for waiter in startWaiters.removeValue(forKey: token) ?? [] { waiter.resume() }
+    }
+
+    /// The pending checkpoint's start time, once its marker is created. If the marker is not created
+    /// by its wait (a stuck queue), time zero: everything a capture finds counts as later.
+    private func checkpointStart(_ id: FolderID) async -> FileTime? {
+        guard let pending = watches[id]?.checkpoint else { return nil }
+        if let time = pending.startedAt { return time }
+        let token = pending.token
+        let timer = Task { [weak self, timing] in
+            do { try await Task.sleep(for: min(pending.deadline - .now, timing.flushWait)) } catch { return }
+            await self?.markerCreated(id, token: token, at: FileTime(seconds: 0, nanoseconds: 0))
+        }
+        await withCheckedContinuation { startWaiters[token, default: []].append($0) }
+        timer.cancel()
+        guard let current = watches[id]?.checkpoint, current.token == token else { return nil }
+        return current.startedAt
+    }
+
     private func releaseCheckpoint(_ id: FolderID, _ token: UInt64) {
         guard let pending = watches[id]?.checkpoint, pending.token == token else { return }
+        for waiter in startWaiters.removeValue(forKey: token) ?? [] { waiter.resume() }
         watches[id]?.checkpoint = nil
         if !pending.heldBack.isEmpty {
             watches[id]?.batch.restore(WatchFlush(paths: Array(pending.heldBack.values)), at: .now)
@@ -583,14 +614,16 @@ public actor Watcher {
     ///   after the events of every deletion this capture found), or every deletion if the marker or
     ///   that marker did not come or events were lost.
     private func review(_ id: FolderID, entries: [CaptureReview.Item]) async -> [String] {
-        guard let pending = watches[id]?.checkpoint, let watch = watches[id] else { return [] }
+        // Recorded meanwhile: this capture records after the checkpoint.
+        guard watches[id]?.checkpoint != nil, let startedAt = await checkpointStart(id),
+              let pending = watches[id]?.checkpoint, let watch = watches[id] else { return [] }
         var later: [String] = []
         var deletions: [String] = []
         for item in entries {
             let entry = item.draft
             if entry.kind == .deleted {
                 deletions.append(entry.relativePath)
-            } else if let ctime = entry.ctime, Self.isEarlier(ctime, than: pending.startedAt) {
+            } else if let ctime = entry.ctime, Self.isEarlier(ctime, than: startedAt) {
                 continue  // as it was before the checkpoint began
             } else if entry.kind == .dir, let previous = item.previous, previous.kind == .dir,
                       previous.inode == entry.inode, previous.mode == entry.mode, previous.bsdFlags == entry.bsdFlags {

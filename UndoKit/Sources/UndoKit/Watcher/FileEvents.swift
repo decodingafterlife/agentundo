@@ -61,13 +61,13 @@ public enum FileEventDelivery: Sendable, Equatable {
 /// Events for one folder. Stops when cancelled or deinitialised.
 public final class FileEventSubscription: Sendable {
     public let deliveries: AsyncStream<FileEventDelivery>
-    private let flushHandler: @Sendable (UInt64) -> Bool
+    private let flushHandler: @Sendable (UInt64) -> FileTime?
     private let cancelHandler: @Sendable () -> Void
 
-    /// `flush` arranges for `.flushed` to follow every event that already happened; it returns
-    /// false if that cannot be arranged (the subscription has ended, or its marker could not be
-    /// written): then `.flushed` never comes.
-    public init(deliveries: AsyncStream<FileEventDelivery>, flush: @escaping @Sendable (UInt64) -> Bool,
+    /// `flush` arranges for `.flushed` to follow every event that already happened and returns the
+    /// marker file's change time; it returns nil if that cannot be arranged (the subscription has
+    /// ended, or its marker could not be written): then `.flushed` never comes.
+    public init(deliveries: AsyncStream<FileEventDelivery>, flush: @escaping @Sendable (UInt64) -> FileTime?,
                 cancel: @escaping @Sendable () -> Void) {
         self.deliveries = deliveries
         flushHandler = flush
@@ -76,11 +76,13 @@ public final class FileEventSubscription: Sendable {
 
     deinit { cancelHandler() }
 
-    /// Arranges for `.flushed` to be delivered after every event that has already happened.
-    /// Returns false if it cannot (the subscription has ended, or the marker could not be written):
-    /// `.flushed` never comes then. Does file system work: call it on a dedicated queue, never
-    /// on Swift concurrency's threads.
-    public func flushBlocking(token: UInt64) -> Bool { flushHandler(token) }
+    /// Arranges for `.flushed` to be delivered after every event that has already happened, and
+    /// returns the change time of the marker file it created: the file system's own clock, the one
+    /// the change times of watched items use (the marker is on their volume). Returns nil if it
+    /// cannot (the subscription has ended, or the marker could not be written): `.flushed` never
+    /// comes then. Does file system work: call it on a dedicated queue, never on Swift
+    /// concurrency's threads.
+    public func flushBlocking(token: UInt64) -> FileTime? { flushHandler(token) }
 
     public func cancel() { cancelHandler() }
 }
@@ -226,24 +228,31 @@ private final class FSEventsStream: @unchecked Sendable {
         return String(path.dropFirst(markers.count + 1))
     }
 
-    /// Creates a marker; `.flushed` is delivered when its event arrives.
-    func flushBlocking(token: UInt64) -> Bool {
+    /// Creates a marker and returns its change time; `.flushed` is delivered when its event arrives.
+    func flushBlocking(token: UInt64) -> FileTime? {
         lock.lock()
         let running = stream != nil && continuation != nil
         let name = "flush-\(UUID().uuidString)"
         if running { pending[name] = token }  // before the file exists, so its event finds it
         lock.unlock()
-        guard running else { return false }
+        guard running else { return nil }
         let descriptor = open(markers + "/" + name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else {
             watcherLog.error("a flush marker could not be created: errno \(errno, privacy: .public)")
             lock.lock()
             pending[name] = nil
             lock.unlock()
-            return false
+            return nil
         }
-        close(descriptor)
-        return true
+        defer { close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0 else {
+            // The marker exists and its event will come; only its time is unknown. Time zero: every
+            // change a pending checkpoint's captures find counts as later than it (held back).
+            watcherLog.error("a flush marker could not be read: errno \(errno, privacy: .public)")
+            return FileTime(seconds: 0, nanoseconds: 0)
+        }
+        return FileTime(info.st_ctimespec)
     }
 
     func stop() {

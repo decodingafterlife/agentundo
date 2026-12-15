@@ -116,10 +116,20 @@ public final class ScriptedEventSource: FileEventSource {
             // The marker counts as no earlier than every event sent so far (its ID is the current one).
             guard let (subscriber, withhold, eventID) = state.withLock({ state -> (Subscriber, Bool, UInt64)? in
                 state.subscribers[key].map { ($0, state.withholdFlushes, state.currentID) }
-            }) else { return false }
-            if withhold { return true }
-            if case .enqueued = subscriber.continuation.yield(.flushed(token: token, eventID: eventID)) { return true }
-            return false
+            }) else { return nil }
+            // A real marker file, for its change time from the volume's clock, as FSEvents' would be.
+            let marker = markers + "/flush-\(UUID().uuidString)"
+            let descriptor = open(marker, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard descriptor >= 0 else { return nil }
+            var info = stat()
+            let read = fstat(descriptor, &info)
+            close(descriptor)
+            unlink(marker)
+            guard read == 0 else { return nil }
+            let created = FileTime(info.st_ctimespec)
+            if withhold { return created }
+            if case .enqueued = subscriber.continuation.yield(.flushed(token: token, eventID: eventID)) { return created }
+            return nil
         }, cancel: remove)
     }
 
