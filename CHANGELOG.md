@@ -88,6 +88,9 @@
   and ACL they had, removing ones added since (Finder tags included). Attributes macOS writes by
   itself when an item is opened are not shown as changes and are left alone on folders; a file
   that was only opened is no longer listed in a restore preview.
+- A randomized model test: seeded random changes beside ignored `node_modules` and `*.tmp`, restores
+  of the folder or one item to random checkpoints, and undos, each checked against a digest of the
+  folder at that checkpoint; ignored paths must be untouched. Fixed seeds on push, new ones nightly.
 - End-to-end safety scenarios on a disk image through the real engine: an agent's `rm -rf` through
   the CLI, git checkout and reset, an npm-style install, editor saves, a mass rename, and restore
   followed by undo; each ends with a restore compared byte for byte. Larger sizes run nightly.

@@ -54,7 +54,7 @@ final class ScenarioEngine: Sendable {
             .checkpoint(path: folder, label: label, sessionID: nil, agent: nil)) else {
             throw ScenarioFailure("checkpoint did not answer with a snapshot")
         }
-        #expect(!snapshot.approximate, "checkpoint \(label) is approximate")
+        #expect(!snapshot.approximate, "checkpoint \(label) is approximate: \(snapshot.approximatePaths ?? [])")
         // Nothing may change between the digest and the checkpoint: the test does nothing meanwhile.
         return Point(snapshot: snapshot, digest: digest)
     }
