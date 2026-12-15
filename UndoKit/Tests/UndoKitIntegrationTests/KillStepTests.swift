@@ -295,16 +295,44 @@ struct KillStepTests {
         }
     }
 
-    /// Every push: the history is created in its first steps, and a kill between GRDB's commit of
-    /// its migrations table and our first migration once left a file every later start refused.
+    /// Every push: the history is created in its first steps (`NewHistory`). Kills there once left
+    /// a file every later start refused: a table without our application id, or a hot journal.
     @Test("killed at each of the first steps of the agent's first start, while its history is created: the next start opens and completes it",
           .safety("M84", "M85"))
     func killedWhileCreatingTheHistory() async throws {
-        for step in 1...6 {
+        let counting = try await KillCase.make(.baseline)
+        let run = try await runHelper([counting.locations.root.path, counting.watched, counting.point(0)])
+        let inPlace = run.output.split(separator: "\n").first { $0.hasPrefix("IN-PLACE ") }.flatMap { Int($0.dropFirst(9)) }
+        #expect(inPlace != nil, "the new history was not put in place whole: \(run.output)")
+        // Every step of the creation, the one that puts it in place, and the next.
+        for step in 1...((inPlace ?? 5) + 1) {
             let kase = try await KillCase.make(.baseline)
             let killed = try await runHelper([kase.locations.root.path, kase.watched, kase.point(step)])
             #expect(killed.killed, "step \(step): the helper finished without reaching it")
             try await kase.audit("first start, step \(step)")
         }
+    }
+
+    @Test("killed in the middle of a write, with uncommitted pages in the WAL: the read-only startup check opens it, and nothing uncommitted is kept",
+          .safety("M84", "M85"))
+    func killedMidWrite() async throws {
+        let volume = try TemporaryAPFSVolume.requireCurrent()
+        let locations = try volume.makeEngineLocations()
+        let watched = try volume.makeScratchDirectory(named: "watched").path
+        try await runAndKill([locations.root.path, watched, "midwrite"])
+        let database = locations.databaseURL.path
+        var info = stat()
+        #expect(lstat(database + "-wal", &info) == 0 && info.st_size > 0, "no WAL with pages")
+        #expect(lstat(database + "-shm", &info) == 0, "no -shm")
+        #expect(Journal.checkPath(locations.databaseURL) == database)  // the plain read-only check
+
+        let startup = try await HistoryStartup.open(locations: locations, clock: SystemWallClock())
+        let (alerts, integrity) = try await startup.journal.withReader { db in
+            (try Int.fetchOne(db, sql: "SELECT count(*) FROM alerts WHERE kind = 'test'") ?? -1,
+             try String.fetchAll(db, sql: "PRAGMA integrity_check"))
+        }
+        #expect(alerts == 0)
+        #expect(integrity == ["ok"])
+        try await startup.journal.close()
     }
 }

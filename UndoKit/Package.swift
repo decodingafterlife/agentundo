@@ -32,7 +32,9 @@ let package = Package(
         .target(name: "UndoTestSupport", dependencies: ["UndoKit"]),
         // Test-only executable: takes a snapshot and stops at a chosen point so a test can kill it
         // with SIGKILL. Not a product: the app's targets never link or embed it (CI checks the bundle).
-        .executableTarget(name: "UndoKillTestHelper", dependencies: ["UndoKit"], path: "Tests/UndoKillTestHelper"),
+        .executableTarget(name: "UndoKillTestHelper",
+                          dependencies: ["UndoKit", .product(name: "GRDB", package: "GRDB.swift")],
+                          path: "Tests/UndoKillTestHelper"),
         .testTarget(name: "UndoKitTests", dependencies: ["UndoKit", "UndoIPC", "UndoCLI", "UndoTestSupport"]),
         .testTarget(name: "UndoKitIntegrationTests",
                     dependencies: ["UndoKit", "UndoCLI", "UndoTestSupport", "UndoKillTestHelper"]),

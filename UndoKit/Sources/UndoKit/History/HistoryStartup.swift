@@ -120,11 +120,13 @@ public enum HistoryStartup {
         }
 
         for backup in try HistoryBackups.list(in: backups) {
-            let candidate = databaseURL.appendingPathExtension("restoring")
-            try? FileManager.default.removeItem(at: candidate)
+            // Under a temporary name of a new history's form (`NewHistory`): switched to WAL mode
+            // there, then put in place whole. A kill leaves a leftover the next open removes.
+            let candidate = directory.appendingPathComponent("\(NewHistory.prefix)\(UUID().uuidString).sqlite")
             // Copied (cloned where possible), so the backup itself stays untouched for a later
             // recovery. Unlike store copies, the database may be copied in full.
             guard copyfile(backup.url.path, candidate.path, nil, copyfile_flags_t(COPYFILE_CLONE | COPYFILE_DATA)) == 0 else {
+                unlink(candidate.path)
                 continue
             }
             do {
@@ -133,8 +135,14 @@ public enum HistoryStartup {
                 try? FileManager.default.removeItem(at: candidate)
                 continue
             }
-            guard renamex_np(candidate.path, databaseURL.path, UInt32(RENAME_EXCL)) == 0 else {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            do {
+                let pool = try Journal.makePool(candidate.path)
+                try pool.writeWithoutTransaction { _ = try $0.checkpoint(.truncate) }
+                try pool.close()
+                try NewHistory.installBlocking(candidate, at: databaseURL)
+            } catch {
+                for suffix in ["", "-wal", "-shm", "-journal"] { unlink(candidate.path + suffix) }
+                throw error
             }
             return Recovery(reason: reason, keptDamagedFiles: kept,
                             source: .backup(backup.url, takenAt: backup.takenAt), foldersFromList: 0)

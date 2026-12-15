@@ -39,6 +39,9 @@ public actor Journal {
         case notOurDatabase(applicationID: Int32)
         /// SQLite reports the file as corrupt or not a database, or `quick_check` failed.
         case damaged(String)
+        /// Files at the history's place that AgentUndo did not make whole: an empty file, or a
+        /// journal or WAL file without its database. Nothing is created over them.
+        case unrecognisedFiles([String])
 
         public var description: String {
             switch self {
@@ -47,6 +50,8 @@ public actor Journal {
             case .notOurDatabase(let id):
                 "the history file belongs to another application (application_id \(id)); nothing was changed"
             case .damaged(let reason): "the history database is damaged: \(reason)"
+            case .unrecognisedFiles(let names):
+                "files AgentUndo did not make are where its history goes (\(names.joined(separator: ", "))); nothing was changed"
             }
         }
     }
@@ -96,37 +101,47 @@ public actor Journal {
         }
     }
 
+    private static func configuration() -> Configuration {
+        var configuration = Configuration()
+        configuration.label = "UndoKit.history"
+        configuration.foreignKeysEnabled = true
+        configuration.prepareDatabase { db in
+            // Apple's SQLite implements fullfsync with F_BARRIERFSYNC (not F_FULLFSYNC): every
+            // commit is ordered after the writes before it (our clones), and a power loss cannot
+            // tear the WAL. Without it a commit issues a plain fsync, which neither orders writes
+            // nor flushes the drive cache on Apple storage. Measured cost: about 0.4 ms per commit.
+            try db.execute(sql: "PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON")
+            if DurableSteps.isInstalled, !db.configuration.readonly {
+                db.add(transactionObserver: CommitSteps(), extent: .databaseLifetime)
+            }
+        }
+        return configuration
+    }
+
+    /// Opens a pool in WAL mode with our settings. GRDB sets synchronous = NORMAL (no flush at
+    /// commit) when it enables WAL, after prepareDatabase: FULL is put back on the writer, the only
+    /// connection that commits.
+    static func makePool(_ path: String) throws -> DatabasePool {
+        let pool = try DatabasePool(path: path, configuration: configuration())
+        try pool.writeWithoutTransaction { try $0.execute(sql: "PRAGMA synchronous = FULL") }
+        return pool
+    }
+
     private static func openBlocking(at url: URL, migrator: DatabaseMigrator, check: String) throws -> DatabasePool {
         do {
+            try NewHistory.removeLeftoversBlocking(in: url.deletingLastPathComponent())
+            var info = stat()
+            if lstat(url.path, &info) != 0 {
+                guard errno == ENOENT else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                try NewHistory.createBlocking(at: url) { path in
+                    let pool = try makePool(path)
+                    try pool.write { try $0.execute(sql: "PRAGMA application_id = \(HistorySchema.applicationID)") }
+                    try migrator.migrate(pool)
+                    return pool
+                }
+            }
             try preflightBlocking(at: url, migrator: migrator, check: check)
-            var configuration = Configuration()
-            configuration.label = "UndoKit.history"
-            configuration.foreignKeysEnabled = true
-            configuration.prepareDatabase { db in
-                // Apple's SQLite implements fullfsync with F_BARRIERFSYNC (not F_FULLFSYNC): every
-                // commit is ordered after the writes before it (our clones), and a power loss cannot
-                // tear the WAL. Without it a commit issues a plain fsync, which neither orders writes
-                // nor flushes the drive cache on Apple storage. Measured cost: about 0.4 ms per commit.
-                try db.execute(sql: "PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON")
-                if DurableSteps.isInstalled, !db.configuration.readonly {
-                    db.add(transactionObserver: CommitSteps(), extent: .databaseLifetime)
-                }
-            }
-            let pool = try DatabasePool(path: url.path, configuration: configuration)
-            // GRDB sets synchronous = NORMAL (no flush at commit) when it enables WAL, after
-            // prepareDatabase: put FULL back on the writer, the only connection that commits.
-            try pool.writeWithoutTransaction { try $0.execute(sql: "PRAGMA synchronous = FULL") }
-            // A new database is marked as ours in a commit of its own, before anything else is
-            // written: GRDB commits its migrations table before our first migration runs, and a
-            // file stopped between the two (killed) would hold a table but no application id,
-            // which the check above refuses as another application's, for good. Marked first,
-            // every point of its creation opens and is completed.
-            try pool.write { db in
-                if try Int32.fetchOne(db, sql: "PRAGMA application_id") == 0,
-                   try Int.fetchOne(db, sql: "SELECT count(*) FROM sqlite_master") == 0 {
-                    try db.execute(sql: "PRAGMA application_id = \(HistorySchema.applicationID)")
-                }
-            }
+            let pool = try makePool(url.path)
             try backUpBeforeMigrating(pool, at: url, migrator: migrator)
             try migrator.migrate(pool)
             try pool.write { db in
@@ -142,19 +157,20 @@ public actor Journal {
     }
 
     /// Read-only checks of an existing database file; see `open`. `check` is `quick_check` or
-    /// `integrity_check`. A missing or empty file passes (it becomes a new database).
+    /// `integrity_check`. A new history never reaches it unfinished (`NewHistory`): an empty file
+    /// is refused like any file we did not make.
     static func preflightBlocking(at url: URL, migrator: DatabaseMigrator, check: String) throws {
         var info = stat()
         if lstat(url.path, &info) != 0 {
-            if errno == ENOENT { return }
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        if info.st_size == 0 { return }
+        // We never leave an empty file there (a new history is put in place whole).
+        if info.st_size == 0 { throw OpenProblem.unrecognisedFiles([url.lastPathComponent]) }
         var configuration = Configuration()
         configuration.readonly = true
         configuration.label = "UndoKit.history.check"
         do {
-            let queue = try DatabaseQueue(path: url.path, configuration: configuration)
+            let queue = try DatabaseQueue(path: checkPath(url), configuration: configuration)
             defer { try? queue.close() }
             try queue.read { db in
                 let applicationID = try Int32.fetchOne(db, sql: "PRAGMA application_id") ?? 0
@@ -177,6 +193,29 @@ public actor Journal {
         } catch let error as DatabaseError where isCorruption(error) {
             throw OpenProblem.damaged(error.description)
         }
+    }
+
+    /// The path the read-only check opens. A read-only connection cannot open a WAL database
+    /// whose `-wal` and `-shm` files are gone (error 14: it cannot create the shared memory), as a
+    /// new history has them after it is put in place (`NewHistory`). With no `-wal` (and no
+    /// rollback `-journal`), every committed page is in the file itself, so it is read as
+    /// immutable, which needs no shared memory and creates nothing. Otherwise it is opened as is.
+    /// Measured with Apple's SQLite: URI file names are enabled, and closing keeps `-wal` and
+    /// `-shm` (a persistent WAL), so a history that was opened before always takes the plain path.
+    static func checkPath(_ url: URL) -> String {
+        var info = stat()
+        let sidecar = ["-wal", "-journal"].contains { lstat(url.path + $0, &info) == 0 || errno != ENOENT }
+        guard !sidecar else { return url.path }
+        var escaped = ""
+        for character in url.path {
+            switch character {
+            case "%": escaped += "%25"
+            case "?": escaped += "%3f"
+            case "#": escaped += "%23"
+            default: escaped.append(character)
+            }
+        }
+        return "file:\(escaped)?immutable=1"
     }
 
     /// Whether an error from SQLite means the database file is damaged: `SQLITE_CORRUPT` or

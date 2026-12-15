@@ -24,10 +24,14 @@
 //                     (restore it to that snapshot, every deletion allowed), cleanup:<seconds since
 //                     1970> (with the clock then, Pro window). Kills itself with SIGKILL right after
 //                     its n-th durable step (`DurableSteps`); with n = 0 it counts them and prints
-//                     "STEPS <count>" before "DONE".
+//                     "STEPS <count>" (and "IN-PLACE <k>" if step k put a new history in place)
+//                     before "DONE".
+//   midwrite          open the history (creating it), then write inside one transaction until
+//                     uncommitted pages are in its WAL, and stop there
 // Prints "STOPPED" (and flushes) when it reaches the point; "DONE" if it never did.
 import Darwin
 import Foundation
+import GRDB
 import os
 import UndoKit
 
@@ -56,11 +60,12 @@ if point.hasPrefix("steps:") {
     let parts = point.split(separator: ":", maxSplits: 3).map(String.init)
     guard parts.count >= 3, let target = Int(parts[1]), target >= 0 else { exit(64) }
     let phase = parts[2], argument = parts.count > 3 ? parts[3] : ""
-    let counter = OSAllocatedUnfairLock(initialState: 0)
-    DurableSteps.install { _ in
-        let step = counter.withLock { count in
-            count += 1
-            return count
+    let counter = OSAllocatedUnfairLock(initialState: (count: 0, inPlace: 0))
+    DurableSteps.install { name in
+        let step = counter.withLock { state in
+            state.count += 1
+            if name == "history-in-place" { state.inPlace = state.count }
+            return state.count
         }
         if step == target { kill(getpid(), SIGKILL) }
     }
@@ -91,8 +96,24 @@ if point.hasPrefix("steps:") {
         exit(64)
     }
     try await startup.journal.close()
-    FileHandle.standardOutput.write(Data("STEPS \(counter.withLock { $0 })\nDONE\n".utf8))
+    let (count, inPlace) = counter.withLock { ($0.count, $0.inPlace) }
+    FileHandle.standardOutput.write(Data("STEPS \(count)\n\(inPlace > 0 ? "IN-PLACE \(inPlace)\n" : "")DONE\n".utf8))
     exit(0)
+}
+if point == "midwrite" {
+    let startup = try await HistoryStartup.open(locations: locations, clock: SystemWallClock())
+    try await startup.journal.close()
+    // A raw connection with a one-page cache: a transaction larger than that spills its pages into
+    // the WAL before it commits.
+    let pool = try DatabasePool(path: locations.databaseURL.path)
+    try pool.writeWithoutTransaction { try $0.execute(sql: "PRAGMA cache_size = 1") }
+    try pool.write { db in
+        for index in 0..<2_000 {
+            try db.execute(sql: "INSERT INTO alerts (kind, created_at, detail) VALUES ('test', ?, ?)",
+                           arguments: [index, String(repeating: "x", count: 2_000)])
+        }
+        stopHere()
+    }
 }
 if point == "policy" {
     try ProcessPolicy.disableDatalessMaterialization()

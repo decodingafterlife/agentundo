@@ -136,29 +136,61 @@ struct HistoryStartupTests {
         #expect(try sha256(temp.database) == before)
     }
 
-    @Test("a new history is marked as ours before anything else: interrupted while being created, it opens and is completed", .safety("M84"))
+    @Test("a new history is built under a temporary name and put in place whole: interrupted, nothing is left at its place, and the next start creates it", .safety("M84"))
     func interruptedCreation() async throws {
         let temp = try TemporaryLocations()
-        // Stopped in the first migration: GRDB has committed its own table, ours rolled back (what a
-        // kill between those two commits leaves).
+        // Stopped in the first migration (GRDB has committed its own table, ours rolled back).
         struct Interrupted: Error {}
         var failing = DatabaseMigrator()
         failing.registerMigration("v1") { _ in throw Interrupted() }
         await #expect(throws: Interrupted.self) {
             _ = try await Journal.open(at: temp.database, clock: TestWallClock(), migrator: failing)
         }
-        let check = try DatabaseQueue(path: temp.database.path, configuration: { var c = Configuration(); c.readonly = true; return c }())
-        let (id, tables) = try await check.read { db in
-            (try Int32.fetchOne(db, sql: "PRAGMA application_id") ?? 0,
-             try String.fetchAll(db, sql: "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"))
-        }
-        try check.close()
-        #expect(id == HistorySchema.applicationID)
-        #expect(tables == ["grdb_migrations"])
+        let directory = temp.database.deletingLastPathComponent().path
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory).filter { $0.hasPrefix("history") } == [])
 
         let startup = try await HistoryStartup.open(locations: temp.locations, clock: TestWallClock())
         #expect(try await startup.journal.folders().isEmpty)
         try await startup.journal.close()
+        let check = try DatabaseQueue(path: temp.database.path, configuration: { var c = Configuration(); c.readonly = true; return c }())
+        let id = try await check.read { try Int32.fetchOne($0, sql: "PRAGMA application_id") }
+        try check.close()
+        #expect(id == HistorySchema.applicationID)
+    }
+
+    @Test("leftovers of an unfinished creation are removed at start; only exact matches of their name, nothing else", .safety("M84"))
+    func leftoversRemoved() async throws {
+        let temp = try TemporaryLocations()
+        let directory = temp.database.deletingLastPathComponent()
+        let uuid = UUID().uuidString
+        let leftovers = ["", "-wal", "-shm", "-journal"].map { "history.creating-\(uuid).sqlite\($0)" }
+        let kept = ["history.creating-\(uuid.replacingOccurrences(of: "-", with: "")).sqlite", "history.creating-notauuid.sqlite",
+                    "history.creating-\(uuid).sqlite.bak", "history.creating-\(uuid).txt", "xhistory.creating-\(uuid).sqlite",
+                    "history.damaged-20261214.sqlite"]
+        for name in leftovers + kept { try Data("x".utf8).write(to: directory.appendingPathComponent(name)) }
+        let startup = try await HistoryStartup.open(locations: temp.locations, clock: TestWallClock())
+        try await startup.journal.close()
+        let names = Set(try FileManager.default.contentsOfDirectory(atPath: directory.path))
+        #expect(names.isDisjoint(with: leftovers))
+        #expect(Set(kept).isSubset(of: names))
+        #expect(names.contains("history.sqlite"))
+        #expect(NewHistory.isLeftover("history.creating-\(uuid).sqlite-wal"))
+        #expect(!NewHistory.isLeftover("history.creating-\(uuid).sqlite-walx"))
+    }
+
+    @Test("an empty file, or a WAL or journal file without its database, at the history's place is refused and left unchanged", .safety("M84"),
+          arguments: ["", "-wal", "-journal"])
+    func strayFilesRefused(_ suffix: String) async throws {
+        let temp = try TemporaryLocations()
+        let path = temp.database.path + suffix
+        try Data(suffix.isEmpty ? [] : Array("not ours".utf8)).write(to: URL(fileURLWithPath: path))
+        let before = try Data(contentsOf: URL(fileURLWithPath: path))
+        await #expect(throws: Journal.OpenProblem.unrecognisedFiles(["history.sqlite\(suffix)"])) {
+            _ = try await HistoryStartup.open(locations: temp.locations, clock: TestWallClock())
+        }
+        #expect(try Data(contentsOf: URL(fileURLWithPath: path)) == before)
+        let names = try FileManager.default.contentsOfDirectory(atPath: temp.database.deletingLastPathComponent().path)
+        #expect(names.filter { $0.hasPrefix("history") } == ["history.sqlite\(suffix)"])
     }
 
     @Test("a file with tables but no application id is still refused: only a new, empty file is taken as ours", .safety("M84"))

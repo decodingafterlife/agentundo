@@ -92,6 +92,11 @@
   commit, restore change or deletion in a baseline, capture, restore or cleanup (or at a random
   time), and every restart is audited: nothing half-made, every snapshot exactly the folder when it
   was taken, every copy present, nothing lost by a restore. Seeded steps on push, every step nightly.
+- A new history (first start, or after a recovery) is built under a temporary name, with every
+  migration applied, in WAL mode and marked as ours, then put in place whole. An agent killed while
+  SQLite switched the new file to WAL mode left a hot journal that the read-only startup check
+  cannot roll back, so every later start failed. The check reads a database without a WAL file as
+  immutable (it needs no shared memory then).
 - An agent killed during its very first start, between GRDB creating its migrations table and the
   first migration, left a history the next start refused as another application's database, for
   good. A new history is now marked as ours before anything else is written to it.
