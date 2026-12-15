@@ -287,9 +287,10 @@ struct KillStepTests {
         // At random times: between steps too, wherever the process happens to be.
         var random = SeededGenerator(seed: 0x7173_0000 + UInt64(KillPhase.allCases.firstIndex(of: phase)!)
                                      + (level == .push ? 0 : UInt64(Date().timeIntervalSince1970 / day) << 8))
-        for _ in 0..<level.pick(push: 1, nightly: 10) {
+        let delays = (0..<level.pick(push: 1, nightly: 10)).map { _ in Double(random.int(in: 0...1_000)) / 1_000 * run.seconds }
+        print("kill times, \(phase): \(delays.map { String(format: "%.3f s", $0) }) of a \(String(format: "%.3f", run.seconds)) s run")
+        for delay in delays {
             let kase = try await KillCase.make(phase)
-            let delay = Double(random.int(in: 0...1_000)) / 1_000 * run.seconds
             _ = try await runHelper([kase.locations.root.path, kase.watched, kase.point(0)], killAfter: delay)
             try await kase.audit("\(phase) killed after \(delay) s")
         }

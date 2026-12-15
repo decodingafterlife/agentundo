@@ -1,0 +1,78 @@
+name: Nightly safety
+
+# The safety suite at full size: UNDO_SAFETY_LEVEL=nightly makes the integration tests use bigger
+# trees (churn with 20,000 files), new randomized-model seeds every night (derived from the date and
+# printed with the command that replays each), and a SIGKILL after every durable step of a
+# baseline, capture, restore and cleanup plus ten kills at random times per phase. The seeds and
+# kill points are listed in the run's summary.
+#
+# Runners and Xcode versions follow ci.yml: the minimum supported macOS and the release toolchain.
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  safety:
+    name: Safety suite, nightly size (${{ matrix.runner }}, Xcode ${{ matrix.xcode }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            xcode: "26.3"
+          - runner: xcode-27
+            xcode: "27.2"
+    env:
+      UNDO_SAFETY_LEVEL: nightly
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Select Xcode ${{ matrix.xcode }}
+        run: |
+          app="/Applications/Xcode_${{ matrix.xcode }}.app"
+          if [ ! -d "$app" ]; then
+            echo "::error::$app is not installed on ${{ matrix.runner }}; update the matrix here and in ci.yml."
+            ls -d /Applications/Xcode*.app
+            exit 1
+          fi
+          sudo xcode-select -s "$app/Contents/Developer"
+          sw_vers
+          xcodebuild -version
+
+      - name: Cache SwiftPM dependencies
+        uses: actions/cache@v6
+        with:
+          path: |
+            UndoKit/.build/checkouts
+            UndoKit/.build/repositories
+            ~/Library/Caches/org.swift.swiftpm
+          key: spm-${{ matrix.runner }}-xcode${{ matrix.xcode }}-${{ hashFiles('UndoKit/Package.resolved') }}
+          restore-keys: |
+            spm-${{ matrix.runner }}-xcode${{ matrix.xcode }}-
+
+      # One at a time, as in ci.yml (a test's time limit runs while it waits for the test gate).
+      - name: Integration tests at nightly size (UndoKit)
+        run: |
+          set -o pipefail
+          swift test --package-path UndoKit --filter UndoKitIntegrationTests --no-parallel 2>&1 | tee "$RUNNER_TEMP/nightly.log"
+
+      - name: Seeds and kill points
+        if: always()
+        run: |
+          {
+            echo "### Seeds and kill points (${{ matrix.runner }})"
+            echo
+            echo '```'
+            grep -E "model seed 0x[0-9a-f]+ \(replay|kill steps,|kill times," "$RUNNER_TEMP/nightly.log" || echo "none printed"
+            echo '```'
+            echo
+            echo "Replay a model seed with UNDO_MODEL_SEED=<seed>, a kill step with UNDO_KILL_STEP=<n>, both with UNDO_SAFETY_LEVEL=nightly."
+          } >> "$GITHUB_STEP_SUMMARY"

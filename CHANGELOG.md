@@ -92,6 +92,9 @@
   commit, restore change or deletion in a baseline, capture, restore or cleanup (or at a random
   time), and every restart is audited: nothing half-made, every snapshot exactly the folder when it
   was taken, every copy present, nothing lost by a restore. Seeded steps on push, every step nightly.
+- A nightly workflow runs the safety suite at full size on the minimum supported macOS and the
+  release toolchain: bigger trees, new model seeds each night, every kill step and random-time
+  kills; the run's summary lists the seeds and kill points to replay.
 - A new history (first start, or after a recovery) is built under a temporary name, with every
   migration applied, in WAL mode and marked as ours, then put in place whole. An agent killed while
   SQLite switched the new file to WAL mode left a hot journal that the read-only startup check
