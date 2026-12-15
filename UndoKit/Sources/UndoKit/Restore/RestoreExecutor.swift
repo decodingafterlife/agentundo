@@ -122,6 +122,7 @@ struct RestoreExecutor {
             if action.kind != .delete || !action.removedWithParent { result.restored.append(action.path) }
             steps += 1
             job.hooks.afterRestoreStep?(steps)
+            DurableSteps.passed("restore")
         } catch let failure as Failure {
             failed.insert(action.path)
             result.issues.append(RestoreIssue(path: action.path, reason: failure.description))
@@ -175,6 +176,7 @@ struct RestoreExecutor {
         guard clonefileat(storeDirectory, storeName, parentFD, temporary, UInt32(CLONE_NOFOLLOW)) == 0 else {
             throw Failure.system("clonefileat", errno)
         }
+        DurableSteps.passed("restore-clone")
         do {
             try prepareClone(temporary, in: parentFD, like: target)
             if let current = action.current {

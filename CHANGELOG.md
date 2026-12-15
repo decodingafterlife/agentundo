@@ -88,6 +88,10 @@
   and ACL they had, removing ones added since (Finder tags included). Attributes macOS writes by
   itself when an item is opened are not shown as changes and are left alone on folders; a file
   that was only opened is no longer listed in a restore preview.
+- Kills at every durable step: a test helper kills itself right after its n-th copy, publish,
+  commit, restore change or deletion in a baseline, capture, restore or cleanup (or at a random
+  time), and every restart is audited: nothing half-made, every snapshot exactly the folder when it
+  was taken, every copy present, nothing lost by a restore. Seeded steps on push, every step nightly.
 - An agent killed during its very first start, between GRDB creating its migrations table and the
   first migration, left a history the next start refused as another application's database, for
   good. A new history is now marked as ours before anything else is written to it.

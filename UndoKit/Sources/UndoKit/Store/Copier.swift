@@ -327,6 +327,7 @@ final class Copier {
             outcome.entries.append(draft(path, .dir, info, storedPath: storedPath(path),
                                          issue: preserved ? nil : .metadataNotPreserved))
             outcome.directories += 1
+            DurableSteps.passed("copy")
         }
     }
 
@@ -515,6 +516,7 @@ final class Copier {
         outcome.copied += 1
         job.progress?.copied(bytes: Int64(info.st_size))
         job.hooks.afterCopy?(outcome.copied)
+        DurableSteps.passed("copy")
     }
 
     private enum FallbackResult {

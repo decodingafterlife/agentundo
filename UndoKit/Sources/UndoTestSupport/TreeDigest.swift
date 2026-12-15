@@ -76,6 +76,13 @@ public struct TreeDigest: Equatable, Sendable {
         return TreeDigest(items: items)
     }
 
+    /// One item, as `of` describes it (never followed). Blocking.
+    public static func item(at path: String, options: Options = Options()) throws -> Item {
+        var info = stat()
+        guard lstat(path, &info) == 0 else { throw Failure(call: "lstat", path: path, code: errno) }
+        return try describe(path, info, options: options)
+    }
+
     /// Only the items whose key passes `include`.
     public func filter(_ include: (String) -> Bool) -> TreeDigest {
         TreeDigest(items: items.filter { include($0.key) })

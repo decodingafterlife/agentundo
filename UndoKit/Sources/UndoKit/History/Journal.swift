@@ -108,6 +108,9 @@ public actor Journal {
                 // tear the WAL. Without it a commit issues a plain fsync, which neither orders writes
                 // nor flushes the drive cache on Apple storage. Measured cost: about 0.4 ms per commit.
                 try db.execute(sql: "PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON")
+                if DurableSteps.isInstalled, !db.configuration.readonly {
+                    db.add(transactionObserver: CommitSteps(), extent: .databaseLifetime)
+                }
             }
             let pool = try DatabasePool(path: url.path, configuration: configuration)
             // GRDB sets synchronous = NORMAL (no flush at commit) when it enables WAL, after

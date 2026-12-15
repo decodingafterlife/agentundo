@@ -118,7 +118,9 @@ extension Journal {
                     continue
                 }
                 switch try StoreFiles.removeCopyBlocking(row.path, in: layout, keep: keep) {
-                case .removed: deleted += 1
+                case .removed:
+                    deleted += 1
+                    DurableSteps.passed("delete")
                 case .alreadyGone: break
                 case .keptNonEmptyDirectory: kept.append(row.path)
                 }

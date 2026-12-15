@@ -280,6 +280,7 @@ public actor SnapshotStore {
             try await StoreFiles.perform {
                 try StoreFiles.publishBlocking(pending, in: layout)
                 afterPublish?()
+                DurableSteps.passed("publish")
             }
             let snapshot = try await journal.record(SnapshotDraft(
                 uuid: pending.uuid, folderID: folder.id, trigger: trigger, label: label, sessionID: sessionID,

@@ -18,9 +18,17 @@
 //   engine            run the agent's engine (real FSEvents), watching the folder; print "RUNNING".
 //                     On SIGTERM, stop as the agent does and exit 0 after printing "STOPPED-CLEAN"
 //   policy            apply the agent's process-wide I/O policy and print "POLICY OFF" if it holds
+//   steps:<n>:<phase>[:<argument>]
+//                     open the history as the agent does and run one phase on the existing data:
+//                     baseline (watch the folder), capture (rescan the watched folder), restore:<id>
+//                     (restore it to that snapshot, every deletion allowed), cleanup:<seconds since
+//                     1970> (with the clock then, Pro window). Kills itself with SIGKILL right after
+//                     its n-th durable step (`DurableSteps`); with n = 0 it counts them and prints
+//                     "STEPS <count>" before "DONE".
 // Prints "STOPPED" (and flushes) when it reaches the point; "DONE" if it never did.
 import Darwin
 import Foundation
+import os
 import UndoKit
 
 let arguments = CommandLine.arguments
@@ -44,6 +52,48 @@ struct FixedClock: WallClock {
 let point = arguments[3]
 let locations = EngineLocations(root: URL(fileURLWithPath: arguments[1], isDirectory: true))
 
+if point.hasPrefix("steps:") {
+    let parts = point.split(separator: ":", maxSplits: 3).map(String.init)
+    guard parts.count >= 3, let target = Int(parts[1]), target >= 0 else { exit(64) }
+    let phase = parts[2], argument = parts.count > 3 ? parts[3] : ""
+    let counter = OSAllocatedUnfairLock(initialState: 0)
+    DurableSteps.install { _ in
+        let step = counter.withLock { count in
+            count += 1
+            return count
+        }
+        if step == target { kill(getpid(), SIGKILL) }
+    }
+    let clock: any WallClock
+    if phase == "cleanup" {
+        guard let seconds = Double(argument) else { exit(64) }
+        clock = FixedClock(date: Date(timeIntervalSince1970: seconds))
+    } else {
+        clock = SystemWallClock()
+    }
+    let startup = try await HistoryStartup.open(locations: locations, clock: clock)
+    let store = try await SnapshotStore.open(journal: startup.journal, locations: locations)
+    switch phase {
+    case "baseline":
+        _ = try await store.watch(arguments[2])
+    case "capture":
+        guard let folder = try await startup.journal.folders().first else { exit(65) }
+        _ = try await store.rescan(folder: folder.id, eventID: nil, deviceUUID: nil)
+    case "restore":
+        guard let snapshot = Int64(argument), let folder = try await startup.journal.folders().first else { exit(65) }
+        let plan = try await store.planRestore(folder: folder.id, scope: .folder, at: .snapshot(snapshot), tier: .pro)
+        _ = try await store.restore(plan, confirmation: RestoreConfirmation(
+            planHash: plan.hash, allowDeletes: true, unlockLocked: false, initiator: .cliNoTerminal), tier: .pro)
+    case "cleanup":
+        _ = try await store.cleanup(license: .confirmed(.pro))
+    default:
+        FileHandle.standardError.write(Data("unknown phase \(phase)\n".utf8))
+        exit(64)
+    }
+    try await startup.journal.close()
+    FileHandle.standardOutput.write(Data("STEPS \(counter.withLock { $0 })\nDONE\n".utf8))
+    exit(0)
+}
 if point == "policy" {
     try ProcessPolicy.disableDatalessMaterialization()
     FileHandle.standardOutput.write(Data((ProcessPolicy.datalessMaterializationIsOff() ? "POLICY OFF\n" : "POLICY ON\n").utf8))
