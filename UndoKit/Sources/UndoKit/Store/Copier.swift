@@ -322,7 +322,7 @@ final class Copier {
         if copy { _ = try child.open() }
         try walk(childFD, relativePath: path, keys: keys, destination: child, record: record)
         if copy {
-            let preserved = applyDirectoryMetadata(from: childFD, info, to: try child.open())
+            let preserved = try applyDirectoryMetadata(from: childFD, info, to: try child.open(), path: path)
             if !preserved { outcome.metadataNotPreserved.append(path) }
             outcome.entries.append(draft(path, .dir, info, storedPath: storedPath(path),
                                          issue: preserved ? nil : .metadataNotPreserved))
@@ -466,6 +466,9 @@ final class Copier {
             switch code {
             case EXDEV, ENOTSUP:
                 throw SnapshotStore.Problem.cloneUnsupported(path: path, errno: code)
+            case ENOSPC, EDQUOT:
+                // The volume is full: copyfile would fail the same way. The capture is retried.
+                throw StoreFiles.Problem.system("clonefile", path: path, errno: code)
             case ENOENT:
                 seen.remove(key)
                 return
@@ -551,6 +554,11 @@ final class Copier {
             var times = (info.st_birthtimespec, info.st_mtimespec)
             if setattrlistat(destinationFD, name, &request, &times, MemoryLayout.size(ofValue: times),
                              UInt32(FSOPT_NOFOLLOW)) != 0 {
+                let code = errno
+                if DiskFull.isFull(code) {  // not the item's fault: the capture is retried (see above)
+                    unlinkat(destinationFD, name, 0)
+                    throw StoreFiles.Problem.system("setattrlistat", path: path, errno: code)
+                }
                 preserved = false
             }
         }
@@ -559,14 +567,25 @@ final class Copier {
 
     /// Gives a filled directory copy its original's extended attributes, ACL, mode, dates and flags,
     /// in that order (a `uchg` flag would block the rest). Returns false if any could not be set.
-    private func applyDirectoryMetadata(from sourceFD: Int32, _ info: stat, to copyFD: Int32) -> Bool {
-        var preserved = fcopyfile(sourceFD, copyFD, nil, copyfile_flags_t(COPYFILE_XATTR | COPYFILE_ACL)) == 0
-        if fchmod(copyFD, info.st_mode & 0o7777) != 0 { preserved = false }
+    /// A full volume throws instead: it says nothing about the item, and a copy recorded without its
+    /// metadata would stay so until the folder next changes (only changed items are looked at
+    /// again); the capture fails and is retried once there is space.
+    private func applyDirectoryMetadata(from sourceFD: Int32, _ info: stat, to copyFD: Int32,
+                                        path: String) throws -> Bool {
+        var preserved = true
+        func check(_ call: String, _ succeeded: Bool) throws {
+            guard !succeeded else { return }
+            let code = errno
+            if DiskFull.isFull(code) { throw StoreFiles.Problem.system(call, path: path, errno: code) }
+            preserved = false
+        }
+        try check("fcopyfile", fcopyfile(sourceFD, copyFD, nil, copyfile_flags_t(COPYFILE_XATTR | COPYFILE_ACL)) == 0)
+        try check("fchmod", fchmod(copyFD, info.st_mode & 0o7777) == 0)
         var request = StoreUnlock.attributes(common: ATTR_CMN_CRTIME | ATTR_CMN_MODTIME)
         var times = (info.st_birthtimespec, info.st_mtimespec)
-        if fsetattrlist(copyFD, &request, &times, MemoryLayout.size(ofValue: times), 0) != 0 { preserved = false }
+        try check("fsetattrlist", fsetattrlist(copyFD, &request, &times, MemoryLayout.size(ofValue: times), 0) == 0)
         let ownerFlags = info.st_flags & UInt32(UF_SETTABLE)
-        if ownerFlags != 0, fchflags(copyFD, ownerFlags) != 0 { preserved = false }
+        if ownerFlags != 0 { try check("fchflags", fchflags(copyFD, ownerFlags) == 0) }
         if info.st_flags & UInt32(SF_SETTABLE) != 0 { preserved = false }  // only root can set these
         return preserved
     }

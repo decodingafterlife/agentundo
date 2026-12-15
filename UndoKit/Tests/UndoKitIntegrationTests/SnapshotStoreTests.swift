@@ -373,9 +373,9 @@ struct SnapshotStoreTests {
     func cloneErrorsFail(_ code: Int32) async throws {
         let hooks = StoreTestHooks(cloneError: { $0 == "b.txt" ? code : nil })
         try await StoreFixture.with(hooks: hooks, files: ["a.txt": "a", "b.txt": "b"]) { fixture in
-            await #expect(throws: SnapshotStore.Problem.cloneUnsupported(path: "b.txt", errno: code)) {
-                try await fixture.store.watch(fixture.watched)
-            }
+            // The folder is added: the failure says so, so that it is watched and retried.
+            let failed = await #expect(throws: BaselineFailed.self) { try await fixture.store.watch(fixture.watched) }
+            #expect(failed?.underlying as? SnapshotStore.Problem == .cloneUnsupported(path: "b.txt", errno: code))
             let folders = try await fixture.journal.folders()
             #expect(folders.count == 1)  // watched, without a baseline yet
             #expect(try await fixture.journal.snapshot(at: Date(timeIntervalSince1970: 4_000_000_000), folder: folders[0].id) == nil)

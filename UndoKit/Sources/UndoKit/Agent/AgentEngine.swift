@@ -594,7 +594,16 @@ public actor AgentEngine {
         case .deniedByPermissions:
             throw AgentError.refused("you do not have permission to read \(path), so AgentUndo cannot copy it")
         }
-        let (folder, result) = try await watcher.watch(path, progress: tracker)
+        let folder: Folder, result: CaptureResult
+        do {
+            (folder, result) = try await watcher.watch(path, progress: tracker)
+        } catch let failed as BaselineFailed {
+            throw failed  // listed and watched; its first copy is retried
+        } catch where DiskFull.matches(error) {
+            // Refused before the folder was added (the history or the folder list could not be
+            // written): nothing is listed, and the request can simply be made again.
+            throw AgentError.failed("\(path) is not watched: the disk is full. Free some space, then watch it again")
+        }
         let statuses = await watcher.statuses()
         let done = tracker.current
         return .watched(WatchResultInfo(
@@ -675,7 +684,7 @@ public actor AgentEngine {
                                       detail: sameVolume ? state : "\(state); not on the store's volume"))
         }
         if let free = try? await EngineMaintenance(store: store).freeSpace() {
-            checks.append(DoctorCheck(name: "free space", ok: free >= 2_000_000_000,
+            checks.append(DoctorCheck(name: "free space", ok: free >= configuration.maintenanceTiming.lowSpaceThreshold,
                                       detail: "\(free / 1_000_000) MB free on the store's volume"))
         }
         return checks

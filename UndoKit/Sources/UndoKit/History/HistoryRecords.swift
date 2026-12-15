@@ -383,6 +383,9 @@ public enum AlertKind: String, Sendable, Equatable, CaseIterable {
     case folderAccessDenied = "folder_access_denied"
     /// The hook could not reach the agent: checkpoints were recorded later from the spool.
     case missedCheckpoints = "missed_checkpoints"
+    /// Changes in a watched folder could not be copied (`reason`: `disk_full`, the store's volume is
+    /// full). They are kept and retried until a capture succeeds; `folder` names the folder.
+    case captureFailed = "capture_failed"
 }
 
 public struct Alert: Sendable, Equatable {

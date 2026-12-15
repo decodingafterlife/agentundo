@@ -88,6 +88,14 @@
   and ACL they had, removing ones added since (Finder tags included). Attributes macOS writes by
   itself when an item is opened are not shown as changes and are left alone on folders; a file
   that was only opened is no longer listed in a restore preview.
+- A full disk: a capture that fails because the store's volume is full is retried and raises a
+  `capture_failed` alert (reason `disk_full`), and nothing is recorded half-made. Before, a
+  folder copy whose extended attributes could not be written was recorded without them and stayed
+  so until the folder changed. A watch refused for a full disk says so; a folder whose first copy
+  fails stays watched and gets its baseline later (it used to be listed but not watched until the
+  agent restarted). A checkpoint on a failing folder tries again instead of giving up at once.
+  Raising `disk_low` or saving the maintenance times on a full disk no longer stops the early
+  cleanup, and `doctor` uses the same low-space threshold as the alert.
 - A randomized model test: seeded random changes beside ignored `node_modules` and `*.tmp`, restores
   of the folder or one item to random checkpoints, and undos, each checked against a digest of the
   folder at that checkpoint; ignored paths must be untouched. Fixed seeds on push, new ones nightly.

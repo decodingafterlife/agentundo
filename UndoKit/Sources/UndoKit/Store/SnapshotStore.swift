@@ -88,12 +88,21 @@ public actor SnapshotStore {
         // compared with that history instead of a new baseline.
         if let old = try await journal.unwatchedFolder(rootInode: UInt64(target.identity.inode)) {
             let folder = try await journal.reattach(old.id, path: target.path, deviceUUID: target.deviceUUID)
-            return (folder, try await rescan(folder: folder.id, eventID: eventID, deviceUUID: target.deviceUUID,
-                                             progress: progress))
+            do {
+                return (folder, try await rescan(folder: folder.id, eventID: eventID, deviceUUID: target.deviceUUID,
+                                                 progress: progress))
+            } catch {
+                throw BaselineFailed(folder: folder, underlying: error)
+            }
         }
         let folder = try await journal.addFolder(path: target.path, caseSensitive: target.caseSensitive,
                                                  deviceUUID: target.deviceUUID, rootInode: UInt64(target.identity.inode))
-        return (folder, try await baseline(folder: folder.id, eventID: eventID, progress: progress))
+        do {
+            return (folder, try await baseline(folder: folder.id, eventID: eventID, progress: progress))
+        } catch {
+            // The folder is in the list now: the caller watches it, and the baseline is retried.
+            throw BaselineFailed(folder: folder, underlying: error)
+        }
     }
 
     /// Stops recording the folder; its history expires with the normal retention, and watching the

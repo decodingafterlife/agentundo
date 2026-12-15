@@ -10,6 +10,8 @@ final class RecordingWork: MaintenanceWork {
         var free: Int64 = 100 * 1_024 * 1_024 * 1_024
         var integrity = ["ok"]
         var newestBackup: Date?
+        /// How many `raiseDiskLow` calls fail (a full disk refusing the history write).
+        var diskLowFailures = 0
     }
 
     private let state = OSAllocatedUnfairLock(initialState: (answers: Answers(), calls: [String]()))
@@ -44,7 +46,15 @@ final class RecordingWork: MaintenanceWork {
 
     func freeSpace() async throws -> Int64 { state.withLock { $0.answers.free } }
 
-    func raiseDiskLow(freeBytes: Int64) async throws { record("disk_low") }
+    func raiseDiskLow(freeBytes: Int64) async throws {
+        record("disk_low")
+        let fail = state.withLock { state in
+            guard state.answers.diskLowFailures > 0 else { return false }
+            state.answers.diskLowFailures -= 1
+            return true
+        }
+        if fail { throw POSIXError(.ENOSPC) }
+    }
 }
 
 @Suite("Maintenance schedule", .timeLimit(.minutes(5)))
@@ -183,6 +193,34 @@ struct MaintenanceSchedulerTests {
         let fine = try await scheduler.tick()
         #expect(!fine.diskLow)
         #expect(setup.work.calls.isEmpty)
+    }
+
+    @Test("on a full disk the alert and the state file may fail: the early cleanup still runs, the alert is tried again after it, and a second failure is thrown", .safety("M29", "M83"))
+    func lowSpaceOnFullDisk() async throws {
+        let setup = try Setup()
+        defer {
+            chmod(setup.directory.path, 0o700)
+            setup.remove()
+        }
+        let scheduler = setup.scheduler()
+        _ = try await scheduler.tick()
+        setup.work.clearCalls()
+        setup.work.set {
+            $0.free = 1_024
+            $0.diskLowFailures = 1
+        }
+        // The state file cannot be written either.
+        #expect(chmod(setup.directory.path, 0o500) == 0)
+        setup.advance(hours: 2)
+        let first = try await scheduler.tick()
+        #expect(first.diskLow)
+        #expect(setup.work.calls == ["disk_low", "cleanup free", "disk_low"])
+
+        setup.work.clearCalls()
+        setup.work.set { $0.diskLowFailures = 2 }
+        setup.advance(hours: 2)
+        await #expect(throws: POSIXError.self) { _ = try await scheduler.tick() }
+        #expect(setup.work.calls == ["disk_low", "cleanup free", "disk_low"])
     }
 
     @Test("a clock that goes back never makes a job run twice in a row; it waits its full interval from then")

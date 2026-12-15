@@ -37,8 +37,9 @@ that feature; the check prints these, and a release build fails while any remain
   (maintained and protected by the system). A file restored for another change comes back as its
   copy is.
 - **R6.** **Fail loudly.** If watching stops, events are dropped without a rescan, the disk has under 2 GB
-  free, a Claude Code session ran with no hook events, or checkpoints were missed while the agent
-  was not running, the menu-bar icon turns amber with the reason. The CLI `doctor` command reports the same checks.
+  free, changes cannot be copied because the disk is full, a Claude Code session ran with no hook
+  events, or checkpoints were missed while the agent was not running, the menu-bar icon turns amber
+  with the reason. The CLI `doctor` command reports the same checks.
 - **R7.** **No file names, paths, contents or commands leave the Mac.** Network use is limited to update
   checks and license activation/validation.
 - **R8.** **Tests never touch real user folders.** They run in temporary directories and on a temporary
@@ -141,6 +142,7 @@ that feature; the check prints these, and a release build fails while any remain
 | M80 | A path changes after a checkpoint's marker before it is copied (also: the checkpoint's limit passes while a capture runs, then `rm -rf` of a folder with an earlier edit) | The checkpoint never includes a change made after its marker: it is marked approximate, lists those paths and shows them at their last version recorded before the marker; the later changes are recorded after it |
 | M81 | Random changes (writes, appends, deletions, renames over files and by case or Unicode form, folders created, renamed and removed, kind changes, modes, dates, xattrs, symlinks) beside ignored `node_modules` and `*.tmp`, with restores of the folder or one item to random checkpoints, and undos (seeded; new seeds nightly) | Each restore gives exactly the state at its checkpoint, never touches an ignored path (same item, inode and change time), and its undo gives back the state before |
 | M82 | Extended attributes or ACL of a folder, or of a file whose data did not change, added, changed or removed since the time (Finder tags included); a system-maintained attribute written by opening the item | Exactly the ones it had then; system-maintained attributes (`com.apple.lastuseddate#PS`, `com.apple.quarantine`, `com.apple.macl`, `com.apple.provenance`) are not listed as changes and are left as they are on folders; a change after the preview is refused |
+| M83 | The store's volume fills up during a capture or the first copy of a newly watched folder | Nothing half-made or degraded is recorded (no copy without its metadata, no partial snapshot, the history passes its integrity check); the folder shows as failing and a `capture_failed` alert (reason `disk_full`) is raised; a refused `watch` says the disk is full and the folder stays watched; once there is space every change, or the baseline, is recorded once |
 
 ## Deferred coverage
 

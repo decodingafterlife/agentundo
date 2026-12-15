@@ -149,7 +149,16 @@ public actor MaintenanceScheduler {
         let free = try await work.freeSpace()
         tick.freeBytes = free
         tick.diskLow = free < timing.lowSpaceThreshold
-        if tick.diskLow { try await work.raiseDiskLow(freeBytes: free) }
+        // On a full disk the history may refuse the alert, and the state file may not be
+        // written: neither may stop the cleanup that frees space. The alert is tried again after
+        // it, and a second failure is thrown at the end.
+        var alertFailure: (any Error)?
+        if tick.diskLow {
+            do { try await work.raiseDiskLow(freeBytes: free) } catch {
+                maintenanceLog.error("disk_low alert not recorded: \(String(describing: error), privacy: .public)")
+                alertFailure = error
+            }
+        }
 
         let dailyDue = state.lastCleanup.map { now.timeIntervalSince($0) >= timing.cleanupInterval } ?? true
         let lowSpaceDue = tick.diskLow
@@ -158,15 +167,28 @@ public actor MaintenanceScheduler {
             // Saved before running: a cleanup that fails or is interrupted is not retried at once.
             if dailyDue { state.lastCleanup = now }
             if tick.diskLow { state.lastLowSpaceCleanup = now }
-            try await saveState(state)
+            do { try await saveState(state) } catch where tick.diskLow {
+                // Not saved: the next tick may clean up early again, which is safe.
+                maintenanceLog.error("maintenance times not saved: \(String(describing: error), privacy: .public)")
+            }
             changed = false
             tick.cleanup = try await work.cleanup(license: await license())
+            if alertFailure != nil {
+                let free = try await work.freeSpace()
+                do {
+                    if free < timing.lowSpaceThreshold { try await work.raiseDiskLow(freeBytes: free) }
+                    alertFailure = nil
+                } catch {
+                    alertFailure = error
+                }
+            }
             if try await work.newestBackup().map({ now.timeIntervalSince($0) >= timing.backupInterval || $0 > now }) ?? true {
                 try await work.makeBackup()
                 tick.backedUp = true
             }
         }
         if changed { try await saveState(state) }
+        if let alertFailure { throw alertFailure }
         return tick
     }
 

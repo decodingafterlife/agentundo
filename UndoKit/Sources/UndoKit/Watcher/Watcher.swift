@@ -150,6 +150,9 @@ public actor Watcher {
         /// Nothing was recorded for the folder yet (its baseline was interrupted): the first full
         /// rescan records a baseline.
         var needsBaseline = false
+        /// A capture failed because the disk is full and the history could not take the
+        /// `capture_failed` alert then: it is raised after the next capture that succeeds.
+        var captureAlertPending = false
     }
 
     public init(store: SnapshotStore, source: any FileEventSource = FSEventsSource(), timing: WatchTiming = .standard) {
@@ -254,7 +257,23 @@ public actor Watcher {
         -> (folder: Folder, baseline: CaptureResult)
     {
         let eventID = source.currentEventID()
-        let (folder, baseline) = try await store.watch(path, eventID: eventID, progress: progress)
+        let folder: Folder, baseline: CaptureResult
+        do {
+            (folder, baseline) = try await store.watch(path, eventID: eventID, progress: progress)
+        } catch let failed as BaselineFailed {
+            // Added but not copied (a full disk): watched from now on, so its first full rescan
+            // records the baseline, retried until it succeeds. Never left listed but unwatched.
+            if watches[failed.folder.id] == nil, let recorded = try await journal.folder(failed.folder.id) {
+                try await startWatching(recorded, isNew: false)
+                let diskFull = DiskFull.matches(failed.underlying)
+                if watches[recorded.id]?.status.state == .watching {
+                    watches[recorded.id]?.status.state = .failing(
+                        diskFull ? "the disk is full: \(failed.underlying)" : String(describing: failed.underlying))
+                }
+                if diskFull { await raiseCaptureFailed(recorded.id) }
+            }
+            throw failed
+        }
         guard let recorded = try await journal.folder(folder.id) else { throw SnapshotStore.Problem.unknownFolder(folder.id) }
         try await startWatching(recorded, isNew: true)
         return (recorded, baseline)
@@ -447,8 +466,15 @@ public actor Watcher {
         // what it records.
         guard await takeTurn(id, until: deadline) else { return try await recordNow(pendingPaths(id)) }
         defer { endTurn(id) }
-        guard let watch = watches[id], let subscription = watch.subscription, watch.status.state == .watching else {
-            // Not streaming (paused, missing, unreadable, failing): nothing pending can be told apart.
+        // A failing folder is tried again: its cause (a full disk) may be gone. If its capture fails
+        // again, the checkpoint is approximate, as for any capture that fails during it.
+        let streaming: Bool
+        switch watches[id]?.status.state {
+        case .watching, .failing: streaming = true
+        default: streaming = false
+        }
+        guard let watch = watches[id], let subscription = watch.subscription, streaming else {
+            // Not streaming (paused, missing, unreadable): nothing pending can be told apart.
             return try await recordNow(pendingPaths(id))
         }
         nextFlushToken += 1
@@ -982,6 +1008,10 @@ public actor Watcher {
             recorded = try await perform(flush, folder: id, review: review)
             watches[id]?.failures = 0
             if case .failing = watches[id]?.status.state { watches[id]?.status.state = .watching }
+            if watches[id]?.captureAlertPending == true {
+                watches[id]?.captureAlertPending = false
+                Task { await self.raiseCaptureFailed(id) }
+            }
         } catch let heldBack as CaptureHeldBack {
             // It read changes made after a pending checkpoint's marker: made again without them.
             watches[id]?.batch.restore(flush, at: .now)
@@ -1021,8 +1051,11 @@ public actor Watcher {
                 await markAccessDenied(id)
                 return
             }
+            let diskFull = DiskFull.matches(error)
+            if diskFull { await raiseCaptureFailed(id) }
+            guard watches[id] != nil else { return }
             watches[id]?.batch.restore(flush, at: .now)
-            watches[id]?.status.state = .failing(String(describing: error))
+            watches[id]?.status.state = .failing(diskFull ? "the disk is full: \(error)" : String(describing: error))
             resolveRecordWaiters(id, all: .failure(WatchFailure(reason: String(describing: error))))
             let failures = (watches[id]?.failures ?? 0) + 1
             watches[id]?.failures = failures
@@ -1131,6 +1164,18 @@ public actor Watcher {
             return .present
         }
         return identity.inode == expected ? .present : .replaced
+    }
+
+    /// A capture of the folder failed because the disk is full (`DiskFull`). The history may be
+    /// unable to take the alert now: then it waits for the folder's next successful capture.
+    private func raiseCaptureFailed(_ id: FolderID) async {
+        guard let folder = watches[id]?.folder else { return }
+        do {
+            try await journal.raiseAlert(.captureFailed, details: ["folder": folder.path, "reason": "disk_full"])
+        } catch {
+            watcherLog.error("could not raise the capture-failed alert: \(String(describing: error), privacy: .public)")
+            watches[id]?.captureAlertPending = true
+        }
     }
 
     private func markMissing(_ id: FolderID) async {
