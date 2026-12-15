@@ -74,7 +74,8 @@ let context = CLIContext(
     currentDirectory: currentDirectory, home: home,
     version: RuntimeInfo.string("CFBundleShortVersionString") ?? "unknown",
     executablePath: executablePath, path: environment["PATH"] ?? "",
-    setInterruptNote: { note in interruptNote.withLock { $0 = note } })
+    setInterruptNote: { note in interruptNote.withLock { $0 = note } },
+    spoolDirectory: MissedCheckpointSpool.defaultDirectory())
 
 guard let service = RuntimeInfo.string(AgentInfoKey.machServiceName) else {
     FileHandle.standardError.write(Data("agentundo: this copy has no agent service name in its Info.plist; run the agentundo inside AgentUndo.app\n".utf8))

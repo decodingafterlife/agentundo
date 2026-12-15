@@ -13,6 +13,8 @@ public enum HookOutcome: Equatable, Sendable {
     /// The agent did not answer in time, or is not running or not ready: a missed checkpoint was
     /// written to the spool (or could not be).
     case spooled(MissedCheckpointSpool.AppendResult)
+    /// The circuit breaker is open (the agent stopped answering): spooled without asking it.
+    case breakerOpen(MissedCheckpointSpool.AppendResult)
     /// The input could not be used; nothing was sent.
     case ignored(String)
 }
@@ -37,7 +39,7 @@ public enum HookMain {
         let input = await readStandardInput(until: deadline)
         let client = machServiceName.map { AgentClient(machServiceName: $0) }
         let outcome = await HookRunner.handle(input: input, client: client, spoolDirectory: spoolDirectory,
-                                              now: Date(), deadline: deadline)
+                                              breaker: spoolDirectory.map(HookBreaker.init), now: Date(), deadline: deadline)
         hookLog.debug("hook finished: \(String(describing: outcome), privacy: .private) in \(String(describing: ContinuousClock.now - start), privacy: .public)")
         exit(0)
     }
@@ -96,10 +98,11 @@ public enum HookMain {
     }
 }
 
-/// The hook's work, apart from the process: parse, ask the agent, spool if it does not answer.
+/// The hook's work, apart from the process: parse, ask the agent (unless the breaker is open),
+/// spool if it does not answer, and tell the breaker how the agent did.
 public enum HookRunner {
-    public static func handle(input: Data?, client: AgentClient?, spoolDirectory: URL?, now: Date,
-                              deadline: ContinuousClock.Instant) async -> HookOutcome {
+    public static func handle(input: Data?, client: AgentClient?, spoolDirectory: URL?, breaker: HookBreaker? = nil,
+                              now: Date, deadline: ContinuousClock.Instant) async -> HookOutcome {
         guard let input else {
             hookLog.error("hook input not read (too large, unreadable or not closed in time)")
             return .ignored("input not read")
@@ -111,20 +114,35 @@ public enum HookRunner {
         }
         let request = payload.request(time: now)
         guard let client else { return spool(request, directory: spoolDirectory) }
+        if let breaker, breaker.isOpen(at: now) {
+            hookLog.notice("agent not answering (breaker open): checkpoint spooled without asking")
+            guard case .spooled(let result) = spool(request, directory: spoolDirectory) else { return .breakerOpen(.failed(EIO)) }
+            return .breakerOpen(result)
+        }
         let remaining = deadline - ContinuousClock.now
         guard remaining > .zero else { return spool(request, directory: spoolDirectory) }
         do {
-            guard case .hook(let checkpoints) = try await client.request(.hook(request), timeout: remaining) else {
+            let response = try await client.request(.hook(request), timeout: remaining)
+            breaker?.recordAnswer()
+            guard case .hook(let checkpoints) = response else {
                 hookLog.error("the agent answered the hook with something else")
                 return .refused("unexpected answer")
             }
             return .answered(checkpoints: checkpoints.count)
         } catch .agent(.notReady(let state)) {
+            breaker?.recordAnswer()
             hookLog.notice("agent not ready (\(state, privacy: .public)): checkpoint spooled")
             return spool(request, directory: spoolDirectory)
         } catch .agent(let error) {
+            breaker?.recordAnswer()
             hookLog.error("the agent refused the hook's checkpoint: \(error.description, privacy: .private)")
             return .refused(error.description)
+        } catch .timedOut {
+            if let state = breaker?.recordTimeout(at: now), state.isOpen(at: now) {
+                hookLog.error("agent did not answer \(state.consecutiveTimeouts, privacy: .public) hooks in a row: breaker open")
+            }
+            hookLog.notice("agent did not answer the hook in time: checkpoint spooled")
+            return spool(request, directory: spoolDirectory)
         } catch {
             hookLog.notice("agent did not answer the hook (\(error.description, privacy: .public)): checkpoint spooled")
             return spool(request, directory: spoolDirectory)

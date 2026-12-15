@@ -184,6 +184,9 @@ struct Session {
         if status.activeAlerts > 0 {
             lines.append("Alerts: \(status.activeAlerts) (open AgentUndo to see them)")
         }
+        if let breaker = status.hookBreaker, breaker.isOpen(at: context.now()) {
+            lines.append("Claude Code hook: the agent is not answering; checkpoints are being recorded as missed")
+        }
         context.out(lines.joined(separator: "\n"))
         return exit
     }
@@ -428,6 +431,7 @@ struct Session {
             exit = .agentUnavailable
         }
         checks.append(commandOnPath())
+        checks.append(hookBreakerCheck())
         if exit == .success, checks.contains(where: { !$0.ok }) { exit = .failure }
         if json {
             context.out(JSONOutput.success(checks, ok: exit == .success, exitCode: exit == .success ? nil : exit.rawValue))
@@ -435,6 +439,29 @@ struct Session {
             context.out(checks.map { "\($0.ok ? "ok  " : "FAIL") \(shown($0.name)): \($0.detail)" }.joined(separator: "\n"))
         }
         return exit
+    }
+
+    /// The hook's circuit breaker, read from its file: open means the agent stopped answering hooks.
+    private func hookBreakerCheck() -> DoctorCheck {
+        let name = "Claude Code hook"
+        guard let directory = context.spoolDirectory else {
+            return DoctorCheck(name: name, ok: true, detail: "no spool folder known; not checked")
+        }
+        let state = HookBreaker(directory: directory).read()
+        let now = context.now()
+        if state.isOpen(at: now), let until = state.openUntil {
+            return DoctorCheck(name: name, ok: false, detail: """
+                the agent did not answer \(state.consecutiveTimeouts) hooks in a row: checkpoints are recorded as \
+                missed without asking it until \(when(until)), then it is asked again
+                """)
+        }
+        if state.consecutiveTimeouts >= HookBreaker.threshold {
+            return DoctorCheck(name: name, ok: false, detail: "the agent stopped answering hooks; the next hook asks it again")
+        }
+        if state.consecutiveTimeouts > 0 {
+            return DoctorCheck(name: name, ok: true, detail: "the agent answered late \(state.consecutiveTimeouts) time(s) in a row recently")
+        }
+        return DoctorCheck(name: name, ok: true, detail: "the agent answers hooks")
     }
 
     /// Which `agentundo` the shell finds first on PATH, and whether it is this one.

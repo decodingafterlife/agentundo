@@ -30,12 +30,16 @@ public struct CLIContext: Sendable {
     public var path: String
     /// Called with a note to print if the user interrupts (Ctrl-C), or nil when there is none.
     public var setInterruptNote: @Sendable (String?) -> Void
+    /// The missed-checkpoint spool's folder, where the hook keeps its circuit breaker: `doctor`
+    /// reads it itself, since an agent that is not answering cannot report it.
+    public var spoolDirectory: URL?
 
     public init(out: @escaping @Sendable (String) -> Void, err: @escaping @Sendable (String) -> Void,
                 readLine: @escaping @Sendable () async -> String?, isInteractive: Bool, stderrIsTerminal: Bool,
                 now: @escaping @Sendable () -> Date = { Date() }, timeZone: TimeZone = .current,
                 currentDirectory: String, home: String, version: String, executablePath: String, path: String,
-                setInterruptNote: @escaping @Sendable (String?) -> Void = { _ in }) {
+                setInterruptNote: @escaping @Sendable (String?) -> Void = { _ in }, spoolDirectory: URL? = nil) {
+        self.spoolDirectory = spoolDirectory
         self.out = out
         self.err = err
         self.readLine = readLine

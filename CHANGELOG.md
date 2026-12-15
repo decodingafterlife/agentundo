@@ -92,6 +92,9 @@
   commit, restore change or deletion in a baseline, capture, restore or cleanup (or at a random
   time), and every restart is audited: nothing half-made, every snapshot exactly the folder when it
   was taken, every copy present, nothing lost by a restore. Seeded steps on push, every step nightly.
+- The hook has a circuit breaker: after three timeouts in a row it records checkpoints as missed
+  at once, without waiting for the agent, for five minutes; then it asks again. `status` and
+  `doctor` say when it is open.
 - `agentundo hook claude-code`: Claude Code's hook for PreToolUse (Bash, Edit, Write, NotebookEdit),
   SessionStart and Stop. It records a checkpoint in the watched folder holding the edited file, else
   the one holding `cwd`, else every watched folder inside `cwd` ("before: rm -rf dist", "before: Edit

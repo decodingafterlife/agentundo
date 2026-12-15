@@ -80,6 +80,21 @@ struct HookEngineTests {
         #expect(stopped.map(\.label) == ["after turn"] && stopped.first?.sessionID == "session-1")
         await engine.stop()
     }
+
+    @Test("status carries the hook's breaker while it is open, read from its file beside the spool")
+    func breakerInStatus() async throws {
+        let volume = try TemporaryAPFSVolume.requireCurrent()
+        let locations = try volume.makeEngineLocations()
+        let engine = AgentEngine(configuration: engineConfiguration(locations))
+        await engine.start()
+        guard case .status(let quiet) = try await engine.expect(.status) else { Issue.record(); return }
+        #expect(quiet.hookBreaker == nil)
+        let now = Date()
+        for _ in 0..<3 { HookBreaker(directory: locations.spoolDirectory).recordTimeout(at: now) }
+        guard case .status(let open) = try await engine.expect(.status) else { Issue.record(); return }
+        #expect(open.hookBreaker?.consecutiveTimeouts == 3 && open.hookBreaker?.isOpen(at: now) == true)
+        await engine.stop()
+    }
 }
 
 /// Runs the test-only hook helper (the same `HookMain` as `agentundo hook claude-code`) as a process.

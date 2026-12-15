@@ -165,9 +165,12 @@ public struct AgentStatusInfo: Codable, Sendable, Equatable {
     public var activeAlerts: Int
     public var freeBytes: Int64?
     public var lastSnapshotAt: Date?
+    /// The Claude Code hook's circuit breaker, unless it is closed with no timeouts.
+    public var hookBreaker: HookBreaker.State?
 
     public init(state: String, detail: String?, agentVersion: String, folders: [FolderInfo], activeAlerts: Int,
-                freeBytes: Int64?, lastSnapshotAt: Date?) {
+                freeBytes: Int64?, lastSnapshotAt: Date?, hookBreaker: HookBreaker.State? = nil) {
+        self.hookBreaker = hookBreaker
         self.state = state
         self.detail = detail
         self.agentVersion = agentVersion

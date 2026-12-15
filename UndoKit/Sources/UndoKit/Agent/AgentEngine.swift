@@ -732,8 +732,19 @@ public actor AgentEngine {
         }
         var detail: String?
         if case .degraded(let reason, _) = state { detail = reason }
+        let breaker = await Self.readHookBreaker(configuration.locations.spoolDirectory)
         return AgentStatusInfo(state: state.name, detail: detail, agentVersion: UndoKitInfo.version, folders: folders,
-                               activeAlerts: alerts, freeBytes: free, lastSnapshotAt: last)
+                               activeAlerts: alerts, freeBytes: free, lastSnapshotAt: last,
+                               hookBreaker: breaker == .closed ? nil : breaker)
+    }
+
+    private static let breakerQueue = DispatchQueue(label: "UndoKit.AgentEngine.hookBreaker")
+
+    /// The hook's breaker file, read off the concurrency pool.
+    static func readHookBreaker(_ directory: URL) async -> HookBreaker.State {
+        await withCheckedContinuation { continuation in
+            breakerQueue.async { continuation.resume(returning: HookBreaker(directory: directory).read()) }
+        }
     }
 
     private func doctor(journal: Journal, store: SnapshotStore, watcher: Watcher) async -> [DoctorCheck] {
