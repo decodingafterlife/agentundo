@@ -53,7 +53,10 @@ struct SafetyCoverageTests {
     /// Every `safety(...)` trait in the test sources, with the test or suite it belongs to.
     static func readCitations() throws -> [Citation] {
         let tests = packageRoot.appendingPathComponent("Tests")
-        let files = try #require(FileManager.default.enumerator(at: tests, includingPropertiesForKeys: nil))
+        guard let enumerator = FileManager.default.enumerator(at: tests, includingPropertiesForKeys: nil) else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        let files = enumerator
             .compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" }
         let trait = "." + "safety("  // split so this file is not read as citing anything
         var citations: [Citation] = []
@@ -77,9 +80,8 @@ struct SafetyCoverageTests {
     }
 
     @Test("every safety rule and test-matrix row names a test that covers it, or a deferred feature")
-    func everyRuleAndRowIsCovered() throws {
-        let document = try Self.readDocument()
-        let citations = try Self.readCitations()
+    func everyRuleAndRowIsCovered() async throws {
+        let (document, citations) = try await offPool { (try Self.readDocument(), try Self.readCitations()) }
         let release = ProcessInfo.processInfo.environment["UNDO_SAFETY_RELEASE"] == "1"
         var problems = document.problems
         #expect(document.ids.filter { $0.hasPrefix("R") }.count >= 10, "rules found: \(document.ids)")

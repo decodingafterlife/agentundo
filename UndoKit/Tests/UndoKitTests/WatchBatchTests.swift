@@ -181,11 +181,13 @@ struct WatchBatchTests {
     }
 }
 
-private let burstQueue = DispatchQueue(label: "WatchBatchTests.bursts")
+private let offPoolQueue = DispatchQueue(label: "UndoKitTests.offPool")
 
-/// Runs CPU-heavy test work on its own queue, never on Swift concurrency's cooperative pool.
-private func offPool<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+/// Runs CPU-heavy or file-reading test work on its own queue, never on Swift concurrency's
+/// cooperative pool: a blocked pool thread delays every other test's resumption (a 200 ms XPC
+/// deadline measured 0.79 s on a 3-core runner while the source scans ran on the pool).
+func offPool<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
     try await withCheckedThrowingContinuation { continuation in
-        burstQueue.async { continuation.resume(with: Result { try work() }) }
+        offPoolQueue.async { continuation.resume(with: Result { try work() }) }
     }
 }

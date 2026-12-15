@@ -7,10 +7,21 @@ import Testing
 @Suite("Test time limits", .timeLimit(.minutes(5)))
 struct TestTimeLimitTests {
     @Test("every test suite has a 5-minute time limit and no test is outside a suite")
-    func everySuiteIsLimited() throws {
+    func everySuiteIsLimited() async throws {
         let tests = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-        let files = try #require(FileManager.default.enumerator(at: tests, includingPropertiesForKeys: nil))
-            .compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" }
+        // Reading the sources runs off the cooperative pool (see `offPool`).
+        let (suites, problems) = try await offPool { try Self.scan(tests) }
+        #expect(suites > 40, "found only \(suites) suites under \(tests.path)")
+        #expect(problems.isEmpty, "\(problems)")
+    }
+
+    private struct NoEnumerator: Error {}
+
+    private static func scan(_ tests: URL) throws -> (Int, [String]) {
+        guard let enumerator = FileManager.default.enumerator(at: tests, includingPropertiesForKeys: nil) else {
+            throw NoEnumerator()
+        }
+        let files = enumerator.compactMap { $0 as? URL }.filter { $0.pathExtension == "swift" }
         var suites = 0
         var problems: [String] = []
         for file in files {
@@ -25,7 +36,6 @@ struct TestTimeLimitTests {
                 if line.hasPrefix("@Test") { problems.append("\(place): test outside a suite") }
             }
         }
-        #expect(suites > 40, "found only \(suites) suites under \(tests.path)")
-        #expect(problems.isEmpty, "\(problems)")
+        return (suites, problems)
     }
 }
