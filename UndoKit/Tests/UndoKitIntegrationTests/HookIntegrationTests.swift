@@ -101,7 +101,16 @@ struct HookEngineTests {
 private struct HookProcess {
     var status: Int32
     var standardOutput: Data
+    var standardError: String
     var seconds: Double
+
+    /// The helper's report: the outcome and the seconds the hook's work took.
+    var report: (outcome: String, seconds: Double)? {
+        guard let line = standardError.split(separator: "\n").last(where: { $0.hasPrefix("OUTCOME ") }) else { return nil }
+        let parts = line.dropFirst(8).split(separator: " ")
+        guard let seconds = parts.last.flatMap({ Double($0) }) else { return nil }
+        return (parts.dropLast().joined(separator: " "), seconds)
+    }
 
     private static let queue = DispatchQueue(label: "hook-process-tests", attributes: .concurrent)
 
@@ -112,18 +121,24 @@ private struct HookProcess {
     }
 
     /// `input` nil: stdin is left open and never written (Claude Code hanging).
-    static func run(_ input: Data?, spool: String, service: String? = nil) async throws -> HookProcess {
+    static func run(_ input: Data?, spool: String, service: String? = nil, arguments extra: [String] = []) async throws
+        -> HookProcess
+    {
         let helper = try helper()
         return try await withCheckedThrowingContinuation { continuation in
             queue.async {
                 do {
                     let process = Process()
                     process.executableURL = URL(fileURLWithPath: helper)
-                    process.arguments = [spool] + (service.map { [$0] } ?? [])
+                    process.arguments = [spool] + (service.map { [$0] } ?? []) + extra
                     let stdin = Pipe(), stdout = Pipe()
+                    let errorFile = FileManager.default.temporaryDirectory.appendingPathComponent("hook-stderr-\(UUID().uuidString)")
+                    FileManager.default.createFile(atPath: errorFile.path, contents: nil)
+                    let errorHandle = try FileHandle(forWritingTo: errorFile)
+                    defer { try? FileManager.default.removeItem(at: errorFile) }
                     process.standardInput = stdin
                     process.standardOutput = stdout
-                    process.standardError = FileHandle.nullDevice
+                    process.standardError = errorHandle
                     let start = Date()
                     try process.run()
                     if let input {
@@ -133,8 +148,10 @@ private struct HookProcess {
                     let output = stdout.fileHandleForReading.readDataToEndOfFile()
                     process.waitUntilExit()
                     if input == nil { try? stdin.fileHandleForWriting.close() }
+                    try errorHandle.close()
+                    let errors = (try? String(contentsOf: errorFile, encoding: .utf8)) ?? ""
                     continuation.resume(returning: HookProcess(status: process.terminationStatus, standardOutput: output,
-                                                               seconds: Date().timeIntervalSince(start)))
+                                                               standardError: errors, seconds: Date().timeIntervalSince(start)))
                 } catch {
                     continuation.resume(throwing: error)
                 }
@@ -214,6 +231,78 @@ struct HookProcessTests {
         #expect(run.status == 0 && run.standardOutput.isEmpty)
         #expect(run.seconds < HookTiming.limit.seconds + 0.5, "\(run.seconds) s")
         #expect(try spooled(spool).isEmpty)
+    }
+
+    /// What is left in a breaker's directory after the hooks ran: the spool, the state and its lock.
+    private func expectBreakerFiles(_ spool: String) throws -> HookBreaker.State {
+        let names = Set(try FileManager.default.contentsOfDirectory(atPath: spool)).subtracting(["calls"])
+        #expect(names == [MissedCheckpointSpool.fileName, HookBreaker.fileName, "hook-breaker.lock"], "\(names.sorted())")
+        let data = try Data(contentsOf: URL(fileURLWithPath: spool + "/" + HookBreaker.fileName))
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        return try decoder.decode(HookBreaker.State.self, from: data)  // valid, whole JSON
+    }
+
+    private func callCount(_ path: String) -> Int {
+        (FileManager.default.contents(atPath: path) ?? Data()).split(separator: UInt8(ascii: "\n")).count
+    }
+
+    @Test("a hung agent, with real hook processes: three timeouts in a row open the breaker; then twenty hooks at once each spool in under 50 ms without calling it; the state file stays valid with nothing left over",
+          .safety("M87", "R4"))
+    func breakerAcrossProcesses() async throws {
+        let spool = try spoolDirectory()
+        defer { try? FileManager.default.removeItem(atPath: spool) }
+        let calls = spool + "/calls"
+        let hung = ["--timeout-transport", "200", calls]
+        func input(_ index: Int) -> Data {
+            Data(#"{"session_id":"s\#(index)","cwd":"/p","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"step \#(index)"}}"#.utf8)
+        }
+        for index in 0..<3 {
+            let run = try await HookProcess.run(input(index), spool: spool, arguments: hung)
+            #expect(run.status == 0 && run.standardOutput.isEmpty)
+            #expect(run.report?.outcome == "spooled(UndoIPC.MissedCheckpointSpool.AppendResult.appended)", "\(run.standardError)")
+            let state = HookBreaker(directory: URL(fileURLWithPath: spool)).read()
+            #expect(state.consecutiveTimeouts == index + 1 && state.isOpen(at: Date()) == (index == 2), "after \(index + 1): \(state)")
+        }
+        #expect(callCount(calls) == 3)
+
+        let runs = try await withThrowingTaskGroup(of: HookProcess.self) { group in
+            for index in 3..<23 { group.addTask { try await HookProcess.run(input(index), spool: spool, arguments: hung) } }
+            return try await group.reduce(into: []) { $0.append($1) }
+        }
+        for run in runs {
+            #expect(run.status == 0 && run.standardOutput.isEmpty)
+            let report = try #require(run.report, "\(run.standardError)")
+            #expect(report.outcome.hasPrefix("breakerOpen(") && report.outcome.contains("appended"), "\(report.outcome)")
+            #expect(report.seconds < 0.05, "\(report.seconds) s")
+        }
+        #expect(callCount(calls) == 3)  // the transport was never called again
+        let state = try expectBreakerFiles(spool)
+        #expect(state.consecutiveTimeouts == 3 && state.isOpen(at: Date()))
+        let lines = try spooled(spool)
+        #expect(lines.count == 23 && Set(lines.map(\.sessionID)).count == 23)
+    }
+
+    @Test("twenty hung-agent hooks at once from a closed breaker: each waits out its timeout, the breaker ends open with a valid state file and nothing left over",
+          .safety("M87"))
+    func concurrentTimeouts() async throws {
+        let spool = try spoolDirectory()
+        defer { try? FileManager.default.removeItem(atPath: spool) }
+        let calls = spool + "/calls"
+        let runs = try await withThrowingTaskGroup(of: HookProcess.self) { group in
+            for index in 0..<20 {
+                let input = Data(#"{"session_id":"s\#(index)","cwd":"/p","hook_event_name":"Stop"}"#.utf8)
+                group.addTask { try await HookProcess.run(input, spool: spool, arguments: ["--timeout-transport", "200", calls]) }
+            }
+            return try await group.reduce(into: []) { $0.append($1) }
+        }
+        #expect(runs.allSatisfy { $0.status == 0 && $0.standardOutput.isEmpty })
+        // Hooks that started after the third timeout was saved skip the transport.
+        let timedOut = runs.filter { $0.report?.outcome.hasPrefix("spooled(") == true }.count
+        #expect(timedOut == callCount(calls) && timedOut >= 3, "\(timedOut) timeouts, \(callCount(calls)) calls")
+        let state = try expectBreakerFiles(spool)
+        #expect(state.consecutiveTimeouts >= 3 && state.consecutiveTimeouts <= timedOut && state.isOpen(at: Date()), "\(state)")
+        #expect(try spooled(spool).count == 20)
     }
 
     @Test("twenty hooks at once with no agent: every one exits 0, and the spool has twenty whole lines")

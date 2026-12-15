@@ -1,13 +1,6 @@
 import Foundation
 import UndoIPC
 
-/// Something that answers agent requests: `AgentClient` over XPC, or a test double.
-public protocol AgentRequesting: Sendable {
-    func request(_ call: AgentCall, timeout: Duration) async throws(AgentCallError) -> AgentResponse
-}
-
-extension AgentClient: AgentRequesting {}
-
 /// Everything the CLI reads from or writes to the outside, so `run` can be tested in-process.
 public struct CLIContext: Sendable {
     /// Writes one line (a newline is added) to standard output.

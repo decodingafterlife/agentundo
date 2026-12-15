@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 import Testing
 @testable import UndoCLI
 import UndoIPC
@@ -56,14 +57,18 @@ struct HookBreakerTests {
         #expect(try String(contentsOfFile: elsewhere, encoding: .utf8).contains("9999999999"))  // never written through
     }
 
-    @Test("concurrent hooks share it: forty timeouts recorded at once from many threads are forty, none lost", .safety("M87"))
+    @Test("concurrent hooks share it: of forty timeouts recorded at once from many threads, every one saved counts (none overwritten); one that cannot get the lock in 20 ms is skipped, not waited for",
+          .safety("M87"))
     func concurrent() throws {
         let directory = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
+        let saved = OSAllocatedUnfairLock(initialState: 0)
         DispatchQueue.concurrentPerform(iterations: 40) { _ in
-            #expect(HookBreaker(directory: directory).recordTimeout(at: Self.t0) != nil)
+            if HookBreaker(directory: directory).recordTimeout(at: Self.t0) != nil { saved.withLock { $0 += 1 } }
         }
-        #expect(HookBreaker(directory: directory).read().consecutiveTimeouts == 40)
+        let count = saved.withLock { $0 }
+        #expect(count >= 1)
+        #expect(HookBreaker(directory: directory).read().consecutiveTimeouts == count)
         let left = try FileManager.default.contentsOfDirectory(atPath: directory.path)
         #expect(Set(left) == [HookBreaker.fileName, "hook-breaker.lock"])  // no temporary files left
     }

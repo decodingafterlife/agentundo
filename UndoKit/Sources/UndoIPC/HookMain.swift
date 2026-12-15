@@ -31,15 +31,23 @@ public enum HookOutcome: Equatable, Sendable {
 public enum HookMain {
     /// Runs the hook and exits 0. `machServiceName` nil: no agent to ask (the spool only).
     public static func runAndExit(machServiceName: String?, spoolDirectory: URL?) async -> Never {
+        await runAndExit(transport: machServiceName.map { AgentClient(machServiceName: $0) }, spoolDirectory: spoolDirectory)
+    }
+
+    /// The same, with any transport to the agent; `report` (tests only) is told the outcome and
+    /// how long the hook's work took.
+    public static func runAndExit(transport: (any AgentRequesting)?, spoolDirectory: URL?,
+                                  report: (@Sendable (HookOutcome, Duration) -> Void)? = nil) async -> Never {
         let start = ContinuousClock.now
         silenceStandardOutput()
         signal(SIGPIPE, SIG_IGN)
         startWatchdog()
         let deadline = start + HookTiming.replyDeadline
         let input = await readStandardInput(until: deadline)
-        let client = machServiceName.map { AgentClient(machServiceName: $0) }
-        let outcome = await HookRunner.handle(input: input, client: client, spoolDirectory: spoolDirectory,
+        let work = ContinuousClock.now
+        let outcome = await HookRunner.handle(input: input, client: transport, spoolDirectory: spoolDirectory,
                                               breaker: spoolDirectory.map(HookBreaker.init), now: Date(), deadline: deadline)
+        report?(outcome, ContinuousClock.now - work)
         hookLog.debug("hook finished: \(String(describing: outcome), privacy: .private) in \(String(describing: ContinuousClock.now - start), privacy: .public)")
         exit(0)
     }
@@ -101,7 +109,7 @@ public enum HookMain {
 /// The hook's work, apart from the process: parse, ask the agent (unless the breaker is open),
 /// spool if it does not answer, and tell the breaker how the agent did.
 public enum HookRunner {
-    public static func handle(input: Data?, client: AgentClient?, spoolDirectory: URL?, breaker: HookBreaker? = nil,
+    public static func handle(input: Data?, client: (any AgentRequesting)?, spoolDirectory: URL?, breaker: HookBreaker? = nil,
                               now: Date, deadline: ContinuousClock.Instant) async -> HookOutcome {
         guard let input else {
             hookLog.error("hook input not read (too large, unreadable or not closed in time)")

@@ -26,6 +26,13 @@ extension AgentCallError: CustomStringConvertible {
     }
 }
 
+/// Something that answers agent requests: `AgentClient` over XPC, or a test double.
+public protocol AgentRequesting: Sendable {
+    func request(_ call: AgentCall, timeout: Duration) async throws(AgentCallError) -> AgentResponse
+}
+
+extension AgentClient: AgentRequesting {}
+
 /// Calls the agent over XPC with a hard deadline.
 ///
 /// Each call opens a connection and invalidates it afterwards. The hook relies on `timeout`
