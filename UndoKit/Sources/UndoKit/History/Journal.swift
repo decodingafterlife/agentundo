@@ -113,6 +113,17 @@ public actor Journal {
             // GRDB sets synchronous = NORMAL (no flush at commit) when it enables WAL, after
             // prepareDatabase: put FULL back on the writer, the only connection that commits.
             try pool.writeWithoutTransaction { try $0.execute(sql: "PRAGMA synchronous = FULL") }
+            // A new database is marked as ours in a commit of its own, before anything else is
+            // written: GRDB commits its migrations table before our first migration runs, and a
+            // file stopped between the two (killed) would hold a table but no application id,
+            // which the check above refuses as another application's, for good. Marked first,
+            // every point of its creation opens and is completed.
+            try pool.write { db in
+                if try Int32.fetchOne(db, sql: "PRAGMA application_id") == 0,
+                   try Int.fetchOne(db, sql: "SELECT count(*) FROM sqlite_master") == 0 {
+                    try db.execute(sql: "PRAGMA application_id = \(HistorySchema.applicationID)")
+                }
+            }
             try backUpBeforeMigrating(pool, at: url, migrator: migrator)
             try migrator.migrate(pool)
             try pool.write { db in

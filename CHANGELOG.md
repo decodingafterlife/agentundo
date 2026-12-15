@@ -88,6 +88,9 @@
   and ACL they had, removing ones added since (Finder tags included). Attributes macOS writes by
   itself when an item is opened are not shown as changes and are left alone on folders; a file
   that was only opened is no longer listed in a restore preview.
+- An agent killed during its very first start, between GRDB creating its migrations table and the
+  first migration, left a history the next start refused as another application's database, for
+  good. A new history is now marked as ours before anything else is written to it.
 - A full disk: a capture that fails because the store's volume is full is retried and raises a
   `capture_failed` alert (reason `disk_full`), and nothing is recorded half-made. Before, a
   folder copy whose extended attributes could not be written was recorded without them and stayed

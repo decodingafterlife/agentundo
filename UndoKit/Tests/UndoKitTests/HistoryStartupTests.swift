@@ -136,6 +136,44 @@ struct HistoryStartupTests {
         #expect(try sha256(temp.database) == before)
     }
 
+    @Test("a new history is marked as ours before anything else: interrupted while being created, it opens and is completed", .safety("M84"))
+    func interruptedCreation() async throws {
+        let temp = try TemporaryLocations()
+        // Stopped in the first migration: GRDB has committed its own table, ours rolled back (what a
+        // kill between those two commits leaves).
+        struct Interrupted: Error {}
+        var failing = DatabaseMigrator()
+        failing.registerMigration("v1") { _ in throw Interrupted() }
+        await #expect(throws: Interrupted.self) {
+            _ = try await Journal.open(at: temp.database, clock: TestWallClock(), migrator: failing)
+        }
+        let check = try DatabaseQueue(path: temp.database.path, configuration: { var c = Configuration(); c.readonly = true; return c }())
+        let (id, tables) = try await check.read { db in
+            (try Int32.fetchOne(db, sql: "PRAGMA application_id") ?? 0,
+             try String.fetchAll(db, sql: "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"))
+        }
+        try check.close()
+        #expect(id == HistorySchema.applicationID)
+        #expect(tables == ["grdb_migrations"])
+
+        let startup = try await HistoryStartup.open(locations: temp.locations, clock: TestWallClock())
+        #expect(try await startup.journal.folders().isEmpty)
+        try await startup.journal.close()
+    }
+
+    @Test("a file with tables but no application id is still refused: only a new, empty file is taken as ours", .safety("M84"))
+    func unmarkedTablesRefused() async throws {
+        let temp = try TemporaryLocations()
+        let other = try DatabaseQueue(path: temp.database.path)
+        try await other.write { try $0.execute(sql: "CREATE TABLE grdb_migrations (identifier TEXT NOT NULL PRIMARY KEY)") }
+        try other.close()
+        let before = try sha256(temp.database)
+        await #expect(throws: Journal.OpenProblem.notOurDatabase(applicationID: 0)) {
+            _ = try await HistoryStartup.open(locations: temp.locations, clock: TestWallClock())
+        }
+        #expect(try sha256(temp.database) == before)
+    }
+
     @Test("v2: snapshots recorded under v1 read as exact after the migration; approximate ones are kept")
     func approximateMigration() async throws {
         let temp = try TemporaryLocations()
