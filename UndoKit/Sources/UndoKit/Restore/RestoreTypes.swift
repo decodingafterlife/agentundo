@@ -65,6 +65,9 @@ public struct RestoreCurrentItem: Sendable, Equatable {
     /// Its ACL denies deleting it: like `uchg`, it is changed only if unlocking was confirmed (the
     /// ACL is then removed after it is saved).
     public var deniesDelete: Bool
+    /// A digest of its extended attributes and ACL when the plan compared them with the store copy
+    /// (`MetadataChecks`): part of the plan hash, so a change after the preview is refused.
+    public var metadata: String?
     /// A folder holding something a restore never touches (ignored items, temporary items, another
     /// volume, AgentUndo's own data, or contents it could not read): it is never deleted.
     public var keepsItems: Bool
@@ -84,6 +87,7 @@ public struct RestoreCurrentItem: Sendable, Equatable {
         self.unsupported = unsupported
         deniesDelete = false
         keepsItems = false
+        metadata = nil
     }
 
     /// Whether the history entry describes this item as it is (same test as a capture's).

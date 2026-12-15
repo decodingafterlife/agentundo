@@ -218,6 +218,9 @@ enum RestorePlanner {
         /// The newest entry of each path under the scope, by key.
         var latest: [String: Entry]
         var disk: RestoreDisk
+        /// Extended attributes, ACL (and for files whose only change is their change time, data)
+        /// compared with the store copies, by key (`MetadataChecks`).
+        var metadata: [String: MetadataCheck] = [:]
         /// Scope paths by key (nil: the whole folder).
         var rootKeys: [String]?
         var gapNotice: GapNotice?
@@ -342,8 +345,12 @@ enum RestorePlanner {
                     if UInt16(then.mode ?? 0) & 0o7777 != now.mode & 0o7777 { details.append("permissions") }
                     if then.bsdFlags != now.flags { details.append("flags") }
                     if then.btime != now.btime { details.append("creation date") }
+                    details += input.metadata[key]?.details ?? []
                 } else if let latest = input.latest[key], latest.id == then.id, now.matches(latest) {
                     // Unchanged since the target time (by the capture's test).
+                } else if let check = input.metadata[key] {
+                    // Only its change time moved: compared with its copy (data, xattrs, ACL).
+                    details += check.details
                 } else {
                     details.append("contents or metadata")
                 }
@@ -358,8 +365,10 @@ enum RestorePlanner {
                     continue
                 }
                 let kind: RestoreAction.Kind = then.kind == .dir && now.kind == .dir ? .metadata : .replace
+                var current = now
+                current.metadata = input.metadata[key]?.digest
                 actions[key] = RestoreAction(kind: kind, path: then.relativePath, details: details, locked: lock.locked,
-                                             removedWithParent: false, target: then, current: now)
+                                             removedWithParent: false, target: then, current: current)
             }
         }
 
@@ -433,6 +442,7 @@ enum RestorePlanner {
             if let now = action.current {
                 text += "\t\(now.path)\t\(now.kind.rawValue)\t\(now.inode)\t\(now.size)\t\(now.mode)\t\(now.flags)"
                 text += "\t\(now.mtime.seconds).\(now.mtime.nanoseconds)\t\(now.ctime.seconds).\(now.ctime.nanoseconds)"
+                text += "\t\(now.metadata ?? "-")"
             }
             text += "\n"
         }

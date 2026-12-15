@@ -84,6 +84,10 @@
   shown at its last version before it and listed, and the checkpoint is marked approximate. The
   Claude Code hook now waits up to 2 s for a complete checkpoint (usually about 20 ms). A stop,
   sleep or restore likewise waits until every change made before it is recorded.
+- A restore gives folders, and files whose data did not change, exactly the extended attributes
+  and ACL they had, removing ones added since (Finder tags included). Attributes macOS writes by
+  itself when an item is opened are not shown as changes and are left alone on folders; a file
+  that was only opened is no longer listed in a restore preview.
 - End-to-end safety scenarios on a disk image through the real engine: an agent's `rm -rf` through
   the CLI, git checkout and reset, an npm-style install, editor saves, a mass rename, and restore
   followed by undo; each ends with a restore compared byte for byte. Larger sizes run nightly.

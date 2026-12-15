@@ -29,7 +29,13 @@ that feature; the check prints these, and a release build fails while any remain
   followed), the modification date (`mtime`, restored with `utimensat`) and the creation date
   (`btime`, restored with `setattrlist` `ATTR_CMN_CRTIME`) are preserved. The inode change time
   (`ctime`) is used only for change detection and cannot be restored. Anything that cannot be
-  preserved is flagged in the timeline.
+  preserved is flagged in the timeline. A restore gives files and folders exactly the extended
+  attributes and ACL they had (removing the ones added since), Finder tags included. Extended
+  attributes macOS writes by itself are not compared and are left as they are on folders:
+  `com.apple.lastuseddate#PS` (written when an app opens the item), `com.apple.quarantine`
+  (Gatekeeper: never removed or added by a restore), `com.apple.macl` and `com.apple.provenance`
+  (maintained and protected by the system). A file restored for another change comes back as its
+  copy is.
 - **R6.** **Fail loudly.** If watching stops, events are dropped without a rescan, the disk has under 2 GB
   free, a Claude Code session ran with no hook events, or checkpoints were missed while the agent
   was not running, the menu-bar icon turns amber with the reason. The CLI `doctor` command reports the same checks.
@@ -133,6 +139,7 @@ that feature; the check prints these, and a release build fails while any remain
 | M78 | Garbage written into the middle of the history (disk image) | Damage reported, newest good backup restored, damaged file kept, store unchanged byte for byte, snapshots unknown to the backup kept and reported |
 | M79 | A checkpoint while a capture is running and more changes wait (also two checkpoints at once, and a capture that outlasts the deadline) | The checkpoint includes every change whose event precedes its marker, even while a capture is running; past its deadline it is recorded as approximate, never as complete |
 | M80 | A path changes after a checkpoint's marker before it is copied (also: the checkpoint's limit passes while a capture runs, then `rm -rf` of a folder with an earlier edit) | The checkpoint never includes a change made after its marker: it is marked approximate, lists those paths and shows them at their last version recorded before the marker; the later changes are recorded after it |
+| M82 | Extended attributes or ACL of a folder, or of a file whose data did not change, added, changed or removed since the time (Finder tags included); a system-maintained attribute written by opening the item | Exactly the ones it had then; system-maintained attributes (`com.apple.lastuseddate#PS`, `com.apple.quarantine`, `com.apple.macl`, `com.apple.provenance`) are not listed as changes and are left as they are on folders; a change after the preview is refused |
 
 ## Deferred coverage
 

@@ -481,10 +481,10 @@ enum StoreUnlock {
     /// (0xffffffff), which means "no ACL". `KAUTH_FILESEC_SIZE(0)` is 44 bytes. `<sys/kauth.h>` declares
     /// these only when `<sys/acl.h>` was included before it, which the Darwin module for Swift does
     /// not arrange, so the layout is spelled out here (a test removes a real ACL with it).
-    private static var noACLRequest: (UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32,
+    static var noACLRequest: (UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32,
                                       UInt32, UInt32, UInt32, UInt32) {
         (8, 44, 0x012C_C16D, 0, 0, 0, 0, 0, 0, 0, 0, 0xFFFF_FFFF, 0)
     }
 
-    private static let noACLRequestSize = 52
+    static let noACLRequestSize = 52
 }

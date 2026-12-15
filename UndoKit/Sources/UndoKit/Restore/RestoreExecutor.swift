@@ -249,7 +249,8 @@ struct RestoreExecutor {
         }
     }
 
-    /// Restored folders get their extended attributes, ACL, mode and dates; folders whose contents
+    /// Restored folders get their extended attributes and ACL (exactly the copy's, see
+    /// `SystemExtendedAttributes`), mode and dates; folders whose contents
     /// changed get their dates back. Deepest first, so a parent's dates are set after its children.
     private mutating func applyFolderMetadata() throws {
         var folders: [String: (entry: Entry, full: Bool)] = [:]
@@ -277,10 +278,14 @@ struct RestoreExecutor {
                     }
                     flagsToSet.append((path, (item.entry.bsdFlags ?? 0) & UInt32(UF_SETTABLE)))
                     if let stored = item.entry.storedPath {
+                        // Exactly the copy's extended attributes and ACL: what the folder did not
+                        // have then is removed. System-maintained attributes are left as they are.
                         let source = try openStoreFolder(stored)
                         defer { close(source) }
-                        guard fcopyfile(source, fd, nil, copyfile_flags_t(COPYFILE_XATTR | COPYFILE_ACL)) == 0 else {
-                            throw Failure.system("fcopyfile", errno)
+                        try ItemMetadata.copyExtendedAttributes(from: source, to: fd)
+                        let wanted = try RestoreACL.read(source)
+                        if try RestoreACL.entries(of: wanted) != RestoreACL.entries(of: try RestoreACL.read(fd)) {
+                            try RestoreACL.write(try RestoreACL.entries(of: wanted) == nil ? nil : wanted, to: fd)
                         }
                     }
                     if let mode = item.entry.mode, fchmod(fd, mode_t(mode & 0o7777)) != 0 {

@@ -44,6 +44,12 @@ extension SnapshotStore {
         let walk = RestoreDisk.Job(folderPath: folder.path, device: storeDevice, rootInode: folder.rootInode, roots: roots,
                                    rules: try Self.rules(of: folder), excluded: excluded, isDataless: hooks.isDataless)
         let disk = try await StoreFiles.perform { try RestoreDisk.readBlocking(walk) }
+        let candidates = MetadataChecks.candidates(target: target, latest: latest, disk: disk)
+        let storeRoot = layout.root, device = storeDevice
+        let metadata = try await StoreFiles.perform {
+            try MetadataChecks.readBlocking(candidates, folderPath: folder.path, device: device, rootInode: folder.rootInode,
+                                            storeRoot: storeRoot)
+        }
         let rootKeys = try roots?.map { try PathKey.key(for: $0, caseSensitive: folder.caseSensitive) }
 
         // A path that existed neither then nor now.
@@ -60,7 +66,7 @@ extension SnapshotStore {
 
         var plan = RestorePlanner.plan(RestorePlanner.Input(
             folder: folder, scope: scope, point: point, targetSnapshot: snapshot, targetTime: time, target: target,
-            latest: latest, disk: disk, rootKeys: rootKeys, gapNotice: gapNotice, user: geteuid()))
+            latest: latest, disk: disk, metadata: metadata, rootKeys: rootKeys, gapNotice: gapNotice, user: geteuid()))
         if !absent.isEmpty {
             plan.cannot += absent.map { RestoreCannot(path: $0, reason: .didNotExist) }
             plan.hash = RestorePlanner.hash(plan.targetSnapshot, plan.actions, plan.cannot)
