@@ -470,6 +470,8 @@ public actor AgentEngine {
                 folder: folder.id, label: label, sessionID: sessionID, agent: agent,
                 markerWait: fromHook ? configuration.hookMarkerWait : nil,
                 deadline: fromHook ? configuration.hookCheckpointDeadline : nil)))
+        case .hook(let request):
+            return .hook(try await hookCheckpoints(request, journal: journal, watcher: watcher))
         case .ignoreRules(let id):
             guard let folder = try await journal.folder(id) else { throw AgentError.notFound("folder \(id)") }
             return .ignoreRules(folder.ignoreRules)
@@ -559,6 +561,59 @@ public actor AgentEngine {
     }
 
     /// The watched folder holding `path` and the path relative to it (`FolderResolver`).
+    /// The watched folders a hook event applies to, each with the edited file's path inside it:
+    /// the folder holding the edited file; else the one holding `cwd`; else every watched folder
+    /// inside `cwd` (Claude started above them). None: no checkpoint, answered at once.
+    func hookTargets(_ request: HookRequest, folders: [Folder]) async -> [(folder: Folder, relativePath: String?)] {
+        func resolve(_ path: String?) async -> (folder: Folder, relativePath: String)? {
+            guard let path else { return nil }
+            do { return try await FolderResolver.resolve(path, in: folders) } catch {
+                engineLog.error("hook path not resolved: \(String(describing: error), privacy: .private)")
+                return nil
+            }
+        }
+        if let found = await resolve(request.filePath) { return [(found.folder, found.relativePath)] }
+        if let found = await resolve(request.cwd) { return [(found.folder, nil)] }
+        guard let cwd = request.cwd, cwd.hasPrefix("/") else { return [] }
+        let prefix = cwd.hasSuffix("/") ? cwd : cwd + "/"
+        return folders.filter { $0.path.hasPrefix(prefix) }.map { ($0, nil) }
+    }
+
+    /// Records a hook's checkpoint in every folder it applies to, at once, each within the hook's
+    /// deadline. A folder that fails is logged and left out; if every one fails, the first error is
+    /// thrown.
+    private func hookCheckpoints(_ request: HookRequest, journal: Journal, watcher: Watcher) async throws
+        -> [SnapshotInfo]
+    {
+        let targets = await hookTargets(request, folders: try await journal.folders())
+        let markerWait = configuration.hookMarkerWait, deadline = configuration.hookCheckpointDeadline
+        let results = await withTaskGroup(of: Result<Snapshot, any Error>.self) { group in
+            for target in targets {
+                group.addTask {
+                    await Result {
+                        try await watcher.checkpoint(folder: target.folder.id,
+                                                     label: request.label(relativePath: target.relativePath),
+                                                     sessionID: request.sessionID, agent: "claude-code",
+                                                     markerWait: markerWait, deadline: deadline)
+                    }
+                }
+            }
+            return await group.reduce(into: []) { $0.append($1) }
+        }
+        var snapshots: [SnapshotInfo] = []
+        var firstError: (any Error)?
+        for result in results {
+            switch result {
+            case .success(let snapshot): snapshots.append(Self.info(snapshot))
+            case .failure(let error):
+                engineLog.error("hook checkpoint failed: \(String(describing: error), privacy: .private)")
+                firstError = firstError ?? error
+            }
+        }
+        if snapshots.isEmpty, let firstError { throw firstError }
+        return snapshots.sorted { ($0.folderID ?? 0) < ($1.folderID ?? 0) }
+    }
+
     private func resolve(_ path: String, journal: Journal) async throws -> (Folder, String) {
         do {
             guard let found = try await FolderResolver.resolve(path, in: try await journal.folders()) else {

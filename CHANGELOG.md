@@ -92,6 +92,12 @@
   commit, restore change or deletion in a baseline, capture, restore or cleanup (or at a random
   time), and every restart is audited: nothing half-made, every snapshot exactly the folder when it
   was taken, every copy present, nothing lost by a restore. Seeded steps on push, every step nightly.
+- `agentundo hook claude-code`: Claude Code's hook for PreToolUse (Bash, Edit, Write, NotebookEdit),
+  SessionStart and Stop. It records a checkpoint in the watched folder holding the edited file, else
+  the one holding `cwd`, else every watched folder inside `cwd` ("before: rm -rf dist", "before: Edit
+  src/app.swift", "session started (startup)", "after turn"). It always exits 0, never writes to
+  stdout, and never runs past 2.3 s (stdin and the agent's answer share the 2.25 s deadline, a
+  watchdog exits past the limit); without an answer it spools a missed checkpoint.
 - A folder renamed or moved while a capture of paths inside it ran was recorded as its files
   deleted and created again, not renamed (found by the nightly mass rename on a slow runner).
   The capture now widens to the deepest folder still there, then to the whole folder, so the

@@ -151,8 +151,4 @@ that feature; the check prints these, and a release build fails while any remain
 Rules and rows below wait for a feature that is not built yet. Tests already written for part of
 them still name the ID.
 
-- R4: the `agentundo hook claude-code` command (exit 0, no stdout, at most 2.3 s with the agent stopped)
 - R6: the menu-bar app's amber status and the check for a Claude Code session without hook events
-- M51: the `agentundo hook claude-code` command with the agent not running
-- M56: the `agentundo hook claude-code` command and its spool-full alert
-- M57: the `agentundo hook claude-code` command

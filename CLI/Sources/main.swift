@@ -11,9 +11,14 @@ let logger = Logger(subsystem: RuntimeInfo.string("CFBundleIdentifier") ?? "agen
 let arguments = Array(CommandLine.arguments.dropFirst())
 
 if arguments.first == "hook" {
-    // The hook must never block or disturb Claude Code: it always exits 0, prints nothing to stdout
-    // and finishes within 200 ms. Implemented with the hook item.
-    exit(0)
+    // Claude Code's hook: always exits 0, never writes to stdout, never runs past HookTiming.limit
+    // (see HookMain). Only `hook claude-code` is known; anything else exits 0 at once.
+    guard arguments.count == 2, arguments[1] == "claude-code" else {
+        logger.error("unknown hook: \(arguments.dropFirst().joined(separator: " "), privacy: .private)")
+        exit(0)
+    }
+    await HookMain.runAndExit(machServiceName: RuntimeInfo.string(AgentInfoKey.machServiceName),
+                              spoolDirectory: MissedCheckpointSpool.defaultDirectory())
 }
 
 /// What to say if the user presses Ctrl-C now (a long watch or restore goes on in the agent).

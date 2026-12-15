@@ -10,7 +10,7 @@ import Foundation
 /// deny with the plan hash), registered with a `registerAppCallback` call, so the agent can ask the
 /// user before running a restore an MCP client requested (initiator `mcp`). Adding them bumps this.
 public enum AgentProtocol {
-    public static let version = 2
+    public static let version = 3
 
     static func encoder() -> PropertyListEncoder {
         let encoder = PropertyListEncoder()
@@ -66,6 +66,10 @@ public enum AgentCall: Codable, Sendable, Equatable {
     case confirmRestore(RestoreConfirm)
     /// Records the changes made so far in the watched folder holding `path`, then a checkpoint.
     case checkpoint(path: String, label: String?, sessionID: String?, agent: String?)
+    /// A Claude Code hook event: the agent picks the watched folders (the one holding the edited
+    /// file, else the one holding `cwd`, else every watched folder inside `cwd`) and records a
+    /// checkpoint in each within the hook's deadline. Answers `.hook` with them (empty: none applies).
+    case hook(HookRequest)
     case ignoreRules(folderID: Int64)
     case setIgnoreRules(folderID: Int64, text: String)
     case doctor
@@ -105,6 +109,7 @@ public enum AgentResponse: Codable, Sendable, Equatable {
     case restorePreview(RestorePreviewInfo)
     case restoreResult(RestoreResultInfo)
     case checkpoint(SnapshotInfo)
+    case hook([SnapshotInfo])
     case ignoreRules(String)
     case doctor([DoctorCheck])
 }

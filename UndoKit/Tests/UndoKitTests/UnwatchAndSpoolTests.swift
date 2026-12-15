@@ -138,6 +138,31 @@ struct UnwatchTests {
 
 @Suite("Missed-checkpoint spool ingest", .timeLimit(.minutes(5)))
 struct SpoolIngestTests {
+    @Test("a spool that reached its size limit is ingested, and the alert says checkpoints may have been dropped", .safety("M56"))
+    func fullSpoolAlert() async throws {
+        let fixture = try await Fixture.make()
+        defer { fixture.remove() }
+        let journal = fixture.journal
+        let folder = try await journal.addFolder(path: "/Volumes/W/project", caseSensitive: false)
+        try await journal.record(SnapshotDraft(folderID: folder.id, trigger: .baseline, entries: [file("a", "s/0/a")]))
+        let spool = MissedCheckpointSpool.self
+        var count = 0
+        while spool.append(MissedCheckpoint(sessionID: "s", time: fixture.clock.now(), label: "before: step \(count)",
+                                            cwd: "/Volumes/W/project"), directory: fixture.directory) == .appended {
+            count += 1
+        }
+        #expect(spool.append(MissedCheckpoint(sessionID: "s", time: fixture.clock.now(), label: "dropped"),
+                             directory: fixture.directory) == .full)
+        fixture.clock.advance(by: 1)
+        let result = try await journal.ingestMissedCheckpoints(from: fixture.directory)
+        #expect(result.spoolWasFull && result.recorded == count)
+        let alert = try #require(try await journal.activeAlerts().first { $0.kind == AlertKind.missedCheckpoints.rawValue })
+        #expect(alert.details["spool_was_full"] as? Bool == true, "\(alert.details)")
+        // Emptied: the next hook can write again.
+        #expect(spool.append(MissedCheckpoint(sessionID: "s", time: fixture.clock.now(), label: "next"),
+                             directory: fixture.directory) == .appended)
+    }
+
     @Test("a missed checkpoint labels the newest snapshot at or before its time, takes no snapshot, and skips duplicates and bad lines", .safety("M55", "R6"))
     func ingest() async throws {
         let fixture = try await Fixture.make()

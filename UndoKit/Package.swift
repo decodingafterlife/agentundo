@@ -35,9 +35,12 @@ let package = Package(
         .executableTarget(name: "UndoKillTestHelper",
                           dependencies: ["UndoKit", .product(name: "GRDB", package: "GRDB.swift")],
                           path: "Tests/UndoKillTestHelper"),
+        // Test-only executable: runs the hook exactly as `agentundo hook claude-code` does
+        // (`HookMain`), so tests can run many hook processes at once. Links only UndoIPC, like the hook.
+        .executableTarget(name: "UndoHookTestHelper", dependencies: ["UndoIPC"], path: "Tests/UndoHookTestHelper"),
         .testTarget(name: "UndoKitTests", dependencies: ["UndoKit", "UndoIPC", "UndoCLI", "UndoTestSupport"]),
         .testTarget(name: "UndoKitIntegrationTests",
-                    dependencies: ["UndoKit", "UndoCLI", "UndoTestSupport", "UndoKillTestHelper"]),
+                    dependencies: ["UndoKit", "UndoCLI", "UndoTestSupport", "UndoKillTestHelper", "UndoHookTestHelper"]),
     ],
     swiftLanguageModes: [.v6]
 )
