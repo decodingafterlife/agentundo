@@ -16,6 +16,9 @@ private let engineLog = Logger(subsystem: "io.github.decodingafterlife.undokit",
 ///
 /// - A database from a newer AgentUndo, or not ours: `degraded`, nothing watched or written, and no
 ///   retry (only an update fixes it). The agent keeps running so the app can say why.
+/// - Another agent holds the data folder's lock (`AgentLock`, taken before the history is opened):
+///   `degraded` ("another AgentUndo agent is running"), nothing opened, retried like any other
+///   startup error (the other may be an agent that is still stopping).
 /// - Any other startup error: `degraded`, retried after 5 s, 30 s, then every 5 minutes.
 /// - SQLite reporting corruption while running (or a failed weekly integrity check): watching stops,
 ///   the history is reopened with a full check and recovered if damaged (`HistoryStartup.Reopen`),
@@ -120,6 +123,8 @@ public actor AgentEngine {
     public let configuration: Configuration
     public private(set) var state: State = .starting
     private var journal: Journal?
+    /// Held from the first start until `stop`: no other engine opens this data folder's history.
+    private var lock: AgentLock?
     private var store: SnapshotStore?
     private var watcher: Watcher?
     private var scheduler: MaintenanceScheduler?
@@ -168,6 +173,10 @@ public actor AgentEngine {
             await tearDown(flush: false)
             engineLog.fault("data folder unusable: \(problem.description, privacy: .private)")
             state = .degraded(reason: problem.description, retrying: false)
+        } catch let problem as AgentLock.Problem {
+            engineLog.fault("engine not started: \(problem.description, privacy: .public)")
+            state = .degraded(reason: problem.description, retrying: true)
+            scheduleRetry(attempt: attempt)
         } catch let problem as Journal.OpenProblem {
             await tearDown(flush: false)
             engineLog.fault("history cannot be used: \(problem.description, privacy: .public)")
@@ -192,6 +201,10 @@ public actor AgentEngine {
 
     private func startup(reopen: HistoryStartup.Reopen) async throws {
         let locations = configuration.locations
+        if lock == nil {
+            let root = locations.root.path
+            lock = try await Journal.onOpenQueue { try AgentLock.acquireBlocking(root: root) }
+        }
         let outcome = try await HistoryStartup.open(locations: locations, clock: configuration.clock, reopen: reopen)
         let journal = outcome.journal
         self.journal = journal
@@ -353,6 +366,7 @@ public actor AgentEngine {
             }
         }
         await tearDown(flush: false)
+        lock = nil
         state = .stopped
         engineLog.notice("engine stopped")
     }

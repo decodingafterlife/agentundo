@@ -74,5 +74,5 @@ jobs:
             grep -E "model seed 0x[0-9a-f]+ \(replay|kill steps,|kill times," "$RUNNER_TEMP/nightly.log" || echo "none printed"
             echo '```'
             echo
-            echo "Replay a model seed with UNDO_MODEL_SEED=<seed>, a kill step with UNDO_KILL_STEP=<n>, both with UNDO_SAFETY_LEVEL=nightly."
+            echo "Replay with UNDO_SAFETY_LEVEL=nightly and: a model seed, UNDO_MODEL_SEED=<seed>; a kill step, UNDO_KILL_STEP=<n>; a random kill time, UNDO_KILL_AT=<phase>:<fraction> (near the same point: timing varies)."
           } >> "$GITHUB_STEP_SUMMARY"

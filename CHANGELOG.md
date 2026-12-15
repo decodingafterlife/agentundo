@@ -92,6 +92,11 @@
   commit, restore change or deletion in a baseline, capture, restore or cleanup (or at a random
   time), and every restart is audited: nothing half-made, every snapshot exactly the folder when it
   was taken, every copy present, nothing lost by a restore. Seeded steps on push, every step nightly.
+- One agent per data folder: the agent takes an exclusive lock in its data folder before it opens
+  the history and holds it until it stops. A second agent opens nothing, reports "another
+  AgentUndo agent is running" and retries until the first has stopped.
+- Kills at random times can be replayed with `UNDO_KILL_AT=<phase>:<fraction>`; the nightly
+  summary lists them.
 - A nightly workflow runs the safety suite at full size on the minimum supported macOS and the
   release toolchain: bigger trees, new model seeds each night, every kill step and random-time
   kills; the run's summary lists the seeds and kill points to replay.

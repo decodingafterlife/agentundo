@@ -10,7 +10,10 @@ import UndoTestSupport
 // publish, each commit, each change a restore makes, each copy cleanup deletes), so the point is
 // exact and needs no race. One run with n = 0 counts the steps S. On push, steps 1 and S and three
 // seeded ones are killed, plus one kill at a random time; nightly, every step and ten random times.
-// Replay one step with UNDO_KILL_STEP=<n>.
+// Replay one step with UNDO_KILL_STEP=<n>. A random time is a fraction of the phase's unkilled run,
+// printed with each; replay one with UNDO_KILL_AT=<phase>:<fraction> (that phase only, no step
+// kills). Timing differs between runs and machines, so a replay lands near the same point, not on
+// the same instruction.
 //
 // After each kill the test starts the history as the agent does and audits it: nothing
 // unrecognised, pending or half-made; every recorded snapshot exactly the folder as it was when it
@@ -250,6 +253,17 @@ private struct KillCase {
     }
 }
 
+/// The random kill time in UNDO_KILL_AT (`<phase>:<fraction>`), if set.
+private func killTimeReplay() throws -> (phase: KillPhase, fraction: Double)? {
+    guard let text = ProcessInfo.processInfo.environment["UNDO_KILL_AT"], !text.isEmpty else { return nil }
+    let parts = text.split(separator: ":", maxSplits: 1).map(String.init)
+    guard parts.count == 2, let phase = KillPhase.allCases.first(where: { "\($0)" == parts[0] }),
+          let fraction = Double(parts[1]), (0...1).contains(fraction) else {
+        throw ScenarioFailure("UNDO_KILL_AT=\(text) is not <phase>:<fraction 0...1> (phases: \(KillPhase.allCases.map { "\($0)" }))")
+    }
+    return (phase, fraction)
+}
+
 /// The steps killed: steps 1 and `count` and three seeded ones on push, every step nightly, or the
 /// one in UNDO_KILL_STEP.
 private func chosenSteps(count: Int, phase: KillPhase, level: SafetyLevel) throws -> [Int] {
@@ -270,11 +284,13 @@ struct KillStepTests {
           .safety("M85", "M69", "M49", "M28", "R1", "R2"), arguments: KillPhase.allCases)
     func killed(phase: KillPhase) async throws {
         let level = try SafetyLevel.current()
+        let replay = try killTimeReplay()
+        if let replay, replay.phase != phase { return }
         let counting = try await KillCase.make(phase)
         let run = try await runHelper([counting.locations.root.path, counting.watched, counting.point(0)])
         let count = try #require(run.steps, "no step count: \(run.output)")
         try await counting.audit("\(phase), not killed")
-        let steps = try chosenSteps(count: count, phase: phase, level: level)
+        let steps = replay == nil ? try chosenSteps(count: count, phase: phase, level: level) : []
         print("kill steps, \(phase): \(count) steps; killing at \(steps) (replay: UNDO_KILL_STEP=<n>)")
 
         for step in steps {
@@ -287,12 +303,14 @@ struct KillStepTests {
         // At random times: between steps too, wherever the process happens to be.
         var random = SeededGenerator(seed: 0x7173_0000 + UInt64(KillPhase.allCases.firstIndex(of: phase)!)
                                      + (level == .push ? 0 : UInt64(Date().timeIntervalSince1970 / day) << 8))
-        let delays = (0..<level.pick(push: 1, nightly: 10)).map { _ in Double(random.int(in: 0...1_000)) / 1_000 * run.seconds }
-        print("kill times, \(phase): \(delays.map { String(format: "%.3f s", $0) }) of a \(String(format: "%.3f", run.seconds)) s run")
-        for delay in delays {
+        let fractions = replay.map { [$0.fraction] }
+            ?? (0..<level.pick(push: 1, nightly: 10)).map { _ in Double(random.int(in: 0...1_000)) / 1_000 }
+        print("kill times, \(phase): \(fractions.map { String(format: "%.3f", $0) }) of a \(String(format: "%.3f", run.seconds)) s run (replay: UNDO_KILL_AT=\(phase):<fraction>)")
+        for fraction in fractions {
+            let delay = fraction * run.seconds
             let kase = try await KillCase.make(phase)
             _ = try await runHelper([kase.locations.root.path, kase.watched, kase.point(0)], killAfter: delay)
-            try await kase.audit("\(phase) killed after \(delay) s")
+            try await kase.audit("\(phase) killed at \(String(format: "%.3f", fraction)) of the run (\(String(format: "%.3f", delay)) s); replay: UNDO_KILL_AT=\(phase):\(String(format: "%.3f", fraction))")
         }
     }
 

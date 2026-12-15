@@ -278,6 +278,45 @@ struct AgentEngineTests {
         await engine.stop()
     }
 
+    @Test("a second engine on the same data folder never opens the history while the first runs; the first keeps working, and the second starts once the first stops", .safety("M86"))
+    func secondEngine() async throws {
+        let volume = try TemporaryAPFSVolume.requireCurrent()
+        let locations = try volume.makeEngineLocations()
+        let watched = try volume.makeScratchDirectory(named: "project")
+        try write(watched.appendingPathComponent("a.txt"), "v1")
+        let first = AgentEngine(configuration: engineConfiguration(locations))
+        await first.start()
+        #expect(await first.state == .running)
+        _ = try await first.expect(.watch(path: watched.path, requestID: nil))
+
+        // Opening the history removes a new history's temporary files: a second engine that got
+        // that far would delete this one.
+        let leftover = locations.root.appendingPathComponent("history.creating-\(UUID().uuidString).sqlite")
+        try write(leftover, "being built")
+        var config = engineConfiguration(locations)
+        config.startRetryDelays = [.milliseconds(100)]
+        let second = AgentEngine(configuration: config)
+        await second.start()
+        #expect(await second.state == .degraded(reason: "another AgentUndo agent is running", retrying: true))
+        #expect(await second.currentJournal == nil)
+        #expect(try await second.handle(.listFolders) == .failure(.notReady(state: await second.state.summary)))
+        try await Task.sleep(for: .milliseconds(500))  // a few retries
+        #expect(await second.state == .degraded(reason: "another AgentUndo agent is running", retrying: true))
+        #expect(FileManager.default.fileExists(atPath: leftover.path))
+
+        // The first is unaffected: a change is recorded and checkpointed.
+        try write(watched.appendingPathComponent("a.txt"), "v2")
+        _ = try await first.expect(.checkpoint(path: watched.path, label: "after the second start", sessionID: nil, agent: nil))
+        let journal = try #require(await first.currentJournal)
+        try await waitUntil("v2 recorded") { try await journal.history(of: "a.txt").count == 2 }
+
+        // Once the first stops, the second's retry takes the lock and opens the history.
+        await first.stop()
+        try await waitUntil("the second running") { await second.state == .running }
+        #expect(!FileManager.default.fileExists(atPath: leftover.path))
+        await second.stop()
+    }
+
     @Test("a database from a newer AgentUndo stops the engine without retrying; another error is retried until it clears", .safety("M77"))
     func degradedStarts() async throws {
         let volume = try TemporaryAPFSVolume.requireCurrent()
