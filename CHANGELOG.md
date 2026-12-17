@@ -92,6 +92,8 @@
   commit, restore change or deletion in a baseline, capture, restore or cleanup (or at a random
   time), and every restart is audited: nothing half-made, every snapshot exactly the folder when it
   was taken, every copy present, nothing lost by a restore. Seeded steps on push, every step nightly.
+- Checkpoint labels made from commands mask likely secrets (secret-named variables and flags,
+  Authorization and Bearer values, URL passwords, known token formats, long key-like strings).
 - An approximate checkpoint keeps why it is approximate (a marker that came late, lost events, a
   later event or change, or changes not recorded by its deadline); `agentundo timeline` shows the
   codes next to "approximate".

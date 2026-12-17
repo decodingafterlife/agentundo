@@ -153,14 +153,23 @@ public struct HookRequest: Codable, Sendable, Equatable {
         }
     }
 
-    /// The command's first non-empty line, its runs of whitespace made single spaces, cut at a
-    /// character boundary with "…" if longer than `commandLabelLength` characters or if more lines
-    /// follow.
+    /// Most of a command's first line looked at for secrets before it is shortened (in characters):
+    /// the label shows far less, and the rest is never shown.
+    static let redactedLength = 8_192
+
+    /// The command's first non-empty line with likely secrets masked (`LabelRedaction`), its runs
+    /// of whitespace made single spaces, cut at a character boundary with "…" if longer than
+    /// `commandLabelLength` characters or if more lines follow. Masking comes before the cut, so a
+    /// secret is never cut short and shown in part.
     static func shortened(_ command: String) -> String {
-        let lines = command.split(whereSeparator: \.isNewline).map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
-            .filter { !$0.isEmpty }
-        guard let first = lines.first else { return "(empty command)" }
-        if first.count > commandLabelLength { return String(first.prefix(commandLabelLength)) + "…" }
-        return lines.count > 1 ? first + " …" : first
+        var lines = command.split(whereSeparator: \.isNewline).lazy.filter { !$0.allSatisfy(\.isWhitespace) }.makeIterator()
+        guard let line = lines.next() else { return "(empty command)" }
+        let more = lines.next() != nil
+        let head = String(line.prefix(redactedLength))
+        let first = LabelRedaction.redact(head).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if first.count > commandLabelLength || head.count < line.count {
+            return String(first.prefix(commandLabelLength)) + "…"
+        }
+        return more ? first + " …" : first
     }
 }
