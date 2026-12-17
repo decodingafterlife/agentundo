@@ -590,11 +590,13 @@ public actor AgentEngine {
         let results = await withTaskGroup(of: Result<Snapshot, any Error>.self) { group in
             for target in targets {
                 group.addTask {
-                    await Result {
-                        try await watcher.checkpoint(folder: target.folder.id,
-                                                     label: request.label(relativePath: target.relativePath),
-                                                     sessionID: request.sessionID, agent: "claude-code",
-                                                     markerWait: markerWait, deadline: deadline)
+                    // Not `Result { try await ... }`: that initializer is newer than Swift 6.2.
+                    do {
+                        return .success(try await watcher.checkpoint(
+                            folder: target.folder.id, label: request.label(relativePath: target.relativePath),
+                            sessionID: request.sessionID, agent: "claude-code", markerWait: markerWait, deadline: deadline))
+                    } catch {
+                        return .failure(error)
                     }
                 }
             }
