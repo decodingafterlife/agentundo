@@ -170,11 +170,14 @@ public actor SnapshotStore {
     /// capture still running records after it. `approximatePaths` are paths whose newest changes
     /// it does not include (see `Snapshot.approximatePaths`).
     public func recordCheckpoint(folder: FolderID, label: String?, sessionID: String?, agent: String?,
-                                 approximate: Bool, approximatePaths: [String] = []) async throws -> Snapshot {
-        try await journal.record(SnapshotDraft(folderID: folder, trigger: .checkpoint, label: label,
-                                               sessionID: sessionID, agent: agent, entries: [],
-                                               approximate: approximate || !approximatePaths.isEmpty,
-                                               approximatePaths: approximatePaths))
+                                 promptID: String? = nil, approximate: Bool, approximatePaths: [String] = []) async throws
+        -> Snapshot
+    {
+        var draft = SnapshotDraft(folderID: folder, trigger: .checkpoint, label: label, sessionID: sessionID, agent: agent,
+                                  entries: [], approximate: approximate || !approximatePaths.isEmpty,
+                                  approximatePaths: approximatePaths)
+        draft.promptID = promptID
+        return try await journal.record(draft)
     }
 
     /// Replaces the folder's ignore rules. Paths the old rules ignored and the new ones include are

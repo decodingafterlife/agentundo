@@ -575,3 +575,38 @@ struct CLICommandTests {
         #expect(result.first?["path"] as? String == "/w" && result.first?["addedAt"] as? String == "2026-12-11T20:00:00.000Z")
     }
 }
+
+@Suite("CLI sessions", .timeLimit(.minutes(5)))
+struct CLISessionTests {
+    @Test("sessions lists each with its times, hook events, checkpoints, folders and changed paths; none yet says how they appear")
+    func listed() async throws {
+        let now = CLITestTimes.now
+        let session = SessionInfo(sessionID: "abc-123", agent: "claude-code", firstEventAt: now - 600, lastEventAt: now - 60,
+                                  cwd: "/nonexistent-home/code/app", hookEvents: 12, missedEvents: 2, startSource: "startup",
+                                  stoppedAt: now - 60, checkpoints: 11, folderIDs: [3], changedPaths: 1)
+        let agent = ScriptedAgent { call in
+            switch call {
+            case .sessions(let limit): return .success(.sessions(limit == 20 ? [session] : []))
+            case .listFolders:
+                return .success(.folders([FolderInfo(id: 3, path: "/nonexistent-home/code/app", state: "watching",
+                                                     detail: nil, addedAt: now - 9_000)]))
+            default: return .failure(.badReply)
+            }
+        }
+        let terminal = FakeTerminal()
+        #expect(await CLI.run(["sessions"], context: terminal.context(interactive: false), agent: agent) == 0)
+        #expect(terminal.out.contains("claude-code session abc-123"))
+        #expect(terminal.out.contains("(startup)") && terminal.out.contains("in ~/code/app"))
+        #expect(terminal.out.contains("12 hook events (2 missed), 11 checkpoints, 1 path changed"))
+        #expect(terminal.out.contains("folders: ~/code/app"))
+
+        let empty = FakeTerminal()
+        #expect(await CLI.run(["sessions", "--limit", "5"], context: empty.context(interactive: false), agent: agent) == 0)
+        #expect(empty.out.contains("No agent sessions yet"))
+        let json = FakeTerminal()
+        #expect(await CLI.run(["sessions", "--json"], context: json.context(interactive: false), agent: agent) == 0)
+        #expect(json.out.contains("\"changedPaths\":1"))
+        #expect(await CLI.run(["sessions", "--limit", "0"], context: FakeTerminal().context(interactive: false),
+                              agent: agent) == ExitCode.usage.rawValue)
+    }
+}

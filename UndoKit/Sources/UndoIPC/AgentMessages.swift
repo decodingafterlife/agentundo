@@ -10,7 +10,7 @@ import Foundation
 /// deny with the plan hash), registered with a `registerAppCallback` call, so the agent can ask the
 /// user before running a restore an MCP client requested (initiator `mcp`). Adding them bumps this.
 public enum AgentProtocol {
-    public static let version = 3
+    public static let version = 4
 
     static func encoder() -> PropertyListEncoder {
         let encoder = PropertyListEncoder()
@@ -73,6 +73,8 @@ public enum AgentCall: Codable, Sendable, Equatable {
     case ignoreRules(folderID: Int64)
     case setIgnoreRules(folderID: Int64, text: String)
     case doctor
+    /// Agent sessions (Claude Code), the newest hook event first, each with what it did (`.sessions`).
+    case sessions(limit: Int)
 }
 
 public struct AgentReply: Codable, Sendable {
@@ -112,6 +114,47 @@ public enum AgentResponse: Codable, Sendable, Equatable {
     case hook([SnapshotInfo])
     case ignoreRules(String)
     case doctor([DoctorCheck])
+    case sessions([SessionInfo])
+}
+
+/// An agent session, from its hook events and the history.
+public struct SessionInfo: Codable, Sendable, Equatable {
+    public var sessionID: String
+    public var agent: String
+    public var firstEventAt: Date
+    public var lastEventAt: Date
+    public var cwd: String?
+    /// Hook events the agent learned of: answered, or later from the missed-checkpoint spool.
+    public var hookEvents: Int
+    public var missedEvents: Int
+    /// The newest session start's source (startup, resume, clear, compact, fork).
+    public var startSource: String?
+    /// The newest end of a turn.
+    public var stoppedAt: Date?
+    /// Recorded checkpoints and missed ones placed later.
+    public var checkpoints: Int
+    /// The watched folders its checkpoints are in.
+    public var folderIDs: [Int64]
+    /// Paths recorded as changed in those folders between its first and last hook event (by
+    /// anything: the history cannot tell who made a change).
+    public var changedPaths: Int
+
+    public init(sessionID: String, agent: String, firstEventAt: Date, lastEventAt: Date, cwd: String?, hookEvents: Int,
+                missedEvents: Int, startSource: String?, stoppedAt: Date?, checkpoints: Int, folderIDs: [Int64],
+                changedPaths: Int) {
+        self.sessionID = sessionID
+        self.agent = agent
+        self.firstEventAt = firstEventAt
+        self.lastEventAt = lastEventAt
+        self.cwd = cwd
+        self.hookEvents = hookEvents
+        self.missedEvents = missedEvents
+        self.startSource = startSource
+        self.stoppedAt = stoppedAt
+        self.checkpoints = checkpoints
+        self.folderIDs = folderIDs
+        self.changedPaths = changedPaths
+    }
 }
 
 public enum AgentError: Error, Codable, Sendable, Equatable, CustomStringConvertible {

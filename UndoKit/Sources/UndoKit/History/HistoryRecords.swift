@@ -111,6 +111,8 @@ public struct Snapshot: Sendable, Equatable {
     public var label: String?
     public var sessionID: String?
     public var agent: String?
+    /// The prompt (an agent's turn) a checkpoint was asked for in.
+    public var promptID: String?
     /// A checkpoint recorded without waiting for every change made just before it (see `v2`).
     public var approximate = false
     /// A checkpoint's paths (each with everything below it) shown at their newest version recorded
@@ -194,6 +196,8 @@ public struct SnapshotDraft: Sendable, Equatable {
     public var label: String?
     public var sessionID: String?
     public var agent: String?
+    /// See `Snapshot.promptID`.
+    public var promptID: String?
     public var entries: [EntryDraft]
     /// The FSEvents event ID these changes bring the folder up to: saved with the snapshot, in the
     /// same transaction, so watching resumes after it.
@@ -310,6 +314,7 @@ extension Snapshot: FetchableRecord {
         label = row["label"]
         sessionID = row["session_id"]
         agent = row["agent"]
+        promptID = row["prompt_id"]
         approximate = row["approximate"]
         if let json: String = row["approximate_paths"] {
             approximatePaths = try JSONDecoder().decode([String].self, from: Data(json.utf8))

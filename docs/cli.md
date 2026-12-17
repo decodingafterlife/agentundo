@@ -15,6 +15,7 @@ itself. `agentundo help` and `agentundo <command> -h` print the same reference a
 | `timeline <folder\|path> [--since T] [--until T] [--limit N]` | A folder's snapshots (newest first, 50 by default) and the gaps in recording while it was watched (a gap under 2 s shows as a restart); for a path inside a folder, that path's versions. |
 | `restore <path>... --at <target> [--dry-run] [--unlock] [--yes]` | Puts the paths back as they were. |
 | `checkpoint <folder\|path> [--label TEXT]` | Records the folder's state now, including changes made just before, and prints the checkpoint id. |
+| `sessions [--limit N]` | Agent sessions (Claude Code), newest first (20 by default): when each ran, its hook events (missed ones too), its checkpoints and folders, and how many paths changed in those folders between its first and last hook event, by anything (the history cannot tell who made a change). |
 | `doctor` | Checks the agent, each folder, the free space, and which `agentundo` the shell runs. |
 | `help [command]`, `version` | Help and versions (this tool's and the agent's). |
 

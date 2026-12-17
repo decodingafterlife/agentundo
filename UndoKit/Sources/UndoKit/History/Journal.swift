@@ -459,11 +459,11 @@ public actor Journal {
             let createdAt = max(DatabaseTime.nanoseconds(clock.now()), latest)
             try db.execute(sql: """
                 INSERT INTO snapshots (uuid, folder_id, created_at, trigger, label, session_id, agent, approximate,
-                  approximate_paths)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  approximate_paths, prompt_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, arguments: [draft.uuid, draft.folderID, createdAt, draft.trigger.rawValue,
                                  draft.label, draft.sessionID, draft.agent, draft.approximate,
-                                 approximatePaths])
+                                 approximatePaths, draft.promptID])
             let snapshotID = db.lastInsertedRowID
             try db.execute(sql: "DELETE FROM pending_snapshots WHERE uuid = ?", arguments: [draft.uuid])
             if let restore = draft.finishesRestore {
@@ -659,6 +659,11 @@ public actor Journal {
                   AND NOT EXISTS (SELECT 1 FROM entries WHERE entries.snapshot_id = snapshots.id)
                 """, arguments: [cutoff])
             let removedSnapshots = db.changesCount
+            // A session whose last event is before the cutoff and none of whose snapshots is left.
+            try db.execute(sql: """
+                DELETE FROM sessions WHERE last_event_at < ?
+                  AND NOT EXISTS (SELECT 1 FROM snapshots WHERE snapshots.session_id = sessions.session_id)
+                """, arguments: [cutoff])
 
             // An unwatched folder whose history has all expired is forgotten (its gaps with it).
             let forgotten = try String.fetchAll(db, sql: """

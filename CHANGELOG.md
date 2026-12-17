@@ -92,6 +92,10 @@
   commit, restore change or deletion in a baseline, capture, restore or cleanup (or at a random
   time), and every restart is audited: nothing half-made, every snapshot exactly the folder when it
   was taken, every copy present, nothing lost by a restore. Seeded steps on push, every step nightly.
+- `agentundo sessions` lists Claude Code sessions: when each ran, its hook events (missed ones
+  too), its checkpoints and folders, and how many paths changed in those folders while it ran.
+- The first hook checkpoint after the agent starts (login, restart, update) is complete: each
+  folder's event stream is warmed up before the folder reports watching.
 - The hook has a circuit breaker: after three timeouts in a row it records checkpoints as missed
   at once, without waiting for the agent, for five minutes; then it asks again. `status` and
   `doctor` say when it is open.

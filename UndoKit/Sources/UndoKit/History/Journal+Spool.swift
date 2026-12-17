@@ -75,9 +75,11 @@ extension Journal {
                           AND label IS ? AND created_at BETWEEN ? AND ?)
                         """, arguments: [record.sessionID, record.label, time &- 1_000_000_000, time &+ window]) ?? false
                     if recorded {
-                        result.alreadyRecorded += 1
+                        result.alreadyRecorded += 1  // the agent answered late: it counted the event then
                         continue
                     }
+                    try Self.noteSessionEvent(SessionEvent(sessionID: record.sessionID, agent: "claude-code", time: record.time,
+                                                           cwd: record.cwd, missed: true), db: db)
                     let sessionFolders = try Int64.fetchAll(db, sql: """
                         SELECT DISTINCT folder_id FROM snapshots WHERE session_id = ? AND folder_id IS NOT NULL ORDER BY folder_id
                         """, arguments: [record.sessionID]).filter(watched.contains)

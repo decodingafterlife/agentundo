@@ -35,9 +35,6 @@ struct HookEngineTests {
 
         let checkpoints = try await hook(engine, .preToolUse, cwd: project + "/src/..", tool: "Bash", command: "rm -rf dist")
         #expect(checkpoints.isEmpty)  // '..' is refused, never guessed at
-        // The first marker on a stream started a moment ago can take longer than the hook's 150 ms
-        // marker wait (measured about 0.2 s here; then 20-45 ms): an ordinary checkpoint first.
-        _ = try await engine.expect(.checkpoint(path: project, label: "watched", sessionID: nil, agent: nil))
         let before = try #require(try await hook(engine, .preToolUse, cwd: project, tool: "Bash", command: "rm -rf dist").first)
         #expect(before.label == "before: rm -rf dist" && before.sessionID == "session-1" && before.trigger == "checkpoint")
         #expect(!before.approximate, "\(before)")
@@ -78,6 +75,58 @@ struct HookEngineTests {
         #expect(started.map(\.label) == ["session started (startup)"])
         let stopped = try await hook(engine, .stop, cwd: one)
         #expect(stopped.map(\.label) == ["after turn"] && stopped.first?.sessionID == "session-1")
+        await engine.stop()
+    }
+
+    @Test("right after the agent starts again (login, restart, update), a hook checkpoint is complete: each folder's stream is warmed up before it reports watching",
+          .safety("M88"))
+    func completeAfterRestart() async throws {
+        let volume = try TemporaryAPFSVolume.requireCurrent()
+        let locations = try volume.makeEngineLocations()
+        let project = try volume.makeScratchDirectory(named: "project").path
+        try write(project + "/a.txt", "one")
+        let first = AgentEngine(configuration: engineConfiguration(locations))
+        await first.start()
+        _ = try await first.expect(.watch(path: project, requestID: nil))
+        await first.stop()
+
+        for round in 0..<3 {
+            try write(project + "/a.txt", "round \(round)")  // changed while the agent was not running
+            let engine = AgentEngine(configuration: engineConfiguration(locations))
+            await engine.start()
+            guard case .folders(let list) = try await engine.expect(.listFolders) else { Issue.record(); return }
+            #expect(list.map(\.state) == ["watching"])
+            let checkpoint = try #require(try await hook(engine, .preToolUse, cwd: project, tool: "Bash",
+                                                         command: "rm -rf dist").first)
+            #expect(!checkpoint.approximate, "round \(round): \(checkpoint)")
+            await engine.stop()
+        }
+    }
+
+    @Test("a session through its hooks: start, a command, a file it wrote, the end of the turn; grouped with its checkpoints, folder and changed path")
+    func sessionThroughHooks() async throws {
+        let volume = try TemporaryAPFSVolume.requireCurrent()
+        let locations = try volume.makeEngineLocations()
+        let project = try volume.makeScratchDirectory(named: "project").path
+        try write(project + "/a.txt", "a")
+        let engine = AgentEngine(configuration: engineConfiguration(locations))
+        await engine.start()
+        _ = try await engine.expect(.watch(path: project, requestID: nil))
+        guard case .sessions(let none) = try await engine.expect(.sessions(limit: 5)) else { Issue.record(); return }
+        #expect(none.isEmpty)
+
+        _ = try await hook(engine, .sessionStart, cwd: project, source: "startup")
+        _ = try await hook(engine, .preToolUse, cwd: project, tool: "Bash", command: "make")
+        try write(project + "/build.out", "built")
+        let after = try #require(try await hook(engine, .stop, cwd: project).first)
+        #expect(!after.approximate)
+        guard case .sessions(let sessions) = try await engine.expect(.sessions(limit: 5)),
+              case .folders(let folders) = try await engine.expect(.listFolders) else { Issue.record(); return }
+        let session = try #require(sessions.first)
+        #expect(sessions.count == 1 && session.sessionID == "session-1" && session.agent == "claude-code")
+        #expect(session.hookEvents == 3 && session.missedEvents == 0 && session.checkpoints == 3)
+        #expect(session.folderIDs == folders.map(\.id) && session.changedPaths == 1, "\(session)")
+        #expect(session.startSource == "startup" && session.stoppedAt == session.lastEventAt && session.cwd == project)
         await engine.stop()
     }
 

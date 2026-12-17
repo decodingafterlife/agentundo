@@ -58,6 +58,9 @@ public actor Watcher {
         public var resumes = 0
         /// Captures of changed paths.
         public var captures = 0
+        /// The folder's event stream has just started and its first marker has not come yet (nor
+        /// its wait passed): reported as starting (`warmUp`).
+        public var warmingUp = false
     }
 
     public let store: SnapshotStore
@@ -174,14 +177,20 @@ public actor Watcher {
     /// rescans it otherwise. A folder that fails to start is marked failing and retried; the others
     /// start regardless. Throws only if the folder list cannot be read.
     public func start() async throws {
+        var started: [FolderID] = []
         for folder in try await journal.folders() where watches[folder.id] == nil {
             do {
-                try await startWatching(folder, isNew: false)
+                try await startWatching(folder, isNew: false, warm: false)
+                started.append(folder.id)
             } catch {
                 watcherLog.error("a watched folder could not be started: \(String(describing: error), privacy: .public)")
                 await reportFailure(error)
                 markStartFailed(folder, error)
             }
+        }
+        // Every stream warms up at once: their waits overlap.
+        await withTaskGroup(of: Void.self) { group in
+            for id in started { group.addTask { await self.warmUp(id) } }
         }
     }
 
@@ -455,11 +464,13 @@ public actor Watcher {
     /// checkpoint is approximate, never later than its marker. A capture still running then records
     /// after the checkpoint.
     public func checkpoint(folder id: FolderID, label: String?, sessionID: String?, agent: String?,
-                           markerWait: Duration? = nil, deadline limit: Duration? = nil) async throws -> Snapshot {
+                           promptID: String? = nil, markerWait: Duration? = nil, deadline limit: Duration? = nil)
+        async throws -> Snapshot
+    {
         let deadline = ContinuousClock.now + (limit ?? timing.flushDeadline)
         func recordNow(_ paths: [String]) async throws -> Snapshot {
             try await store.recordCheckpoint(folder: id, label: label, sessionID: sessionID, agent: agent,
-                                             approximate: true, approximatePaths: paths)
+                                             promptID: promptID, approximate: true, approximatePaths: paths)
         }
         guard watches[id] != nil else { return try await recordNow([]) }
         // Another operation on the folder (a long restore) outlasting the deadline: recorded now, before
@@ -498,7 +509,8 @@ public actor Watcher {
             if complete, let pending = watches[id]?.checkpoint {
                 let held = Self.outermostPaths(Array(pending.heldBack.values), caseSensitive: watch.folder.caseSensitive)
                 snapshot = try await store.recordCheckpoint(folder: id, label: label, sessionID: sessionID, agent: agent,
-                                                            approximate: !held.isEmpty, approximatePaths: held)
+                                                            promptID: promptID, approximate: !held.isEmpty,
+                                                            approximatePaths: held)
             } else {
                 snapshot = try await recordNow(pendingPaths(id))
             }
@@ -794,7 +806,7 @@ public actor Watcher {
         watches[folder]?.status
     }
 
-    private func startWatching(_ folder: Folder, isNew: Bool) async throws {
+    private func startWatching(_ folder: Folder, isNew: Bool, warm: Bool = true) async throws {
         let rules = try IgnoreRules(folder.ignoreRules, caseSensitive: folder.caseSensitive)
         var watch = FolderWatch(folder: folder, batch: WatchBatch(folderPath: folder.path, rules: rules, timing: timing),
                                 status: Status(state: .watching))
@@ -819,6 +831,27 @@ public actor Watcher {
             return
         }
         try await subscribe(folder.id, isNew: isNew)
+        if warm { await warmUp(folder.id) }
+    }
+
+    /// The first marker on a new FSEvents stream takes about ten times longer than later ones
+    /// (measured: about 0.2 s, then about 20 ms), longer than a hook checkpoint waits for its marker
+    /// (150 ms): the first hook checkpoint after a login, restart or update would be approximate.
+    /// So one marker is sent as soon as a stream starts and waited for, at most `flushWait`, before
+    /// the folder reports watching. It takes the folder's turn: a checkpoint asked for meanwhile
+    /// waits for it (within its own deadline), then finds the stream warm.
+    private func warmUp(_ id: FolderID) async {
+        guard watches[id]?.subscription != nil else { return }
+        let deadline = ContinuousClock.now + timing.flushWait
+        let turn = await takeTurn(id, until: deadline)
+        defer {
+            if turn { endTurn(id) }
+            watches[id]?.status.warmingUp = false
+        }
+        guard turn, let subscription = watches[id]?.subscription else { return }
+        nextFlushToken += 1
+        let marker = await sendMarker(id, token: nextFlushToken, subscription: subscription, wait: deadline - .now)
+        if marker == nil { watcherLog.error("a folder's event stream did not deliver its warm-up marker in time") }
     }
 
     /// Starts the folder's event stream: from its saved event ID if that can be trusted, otherwise
@@ -869,6 +902,7 @@ public actor Watcher {
         }
     }
 
+    /// Every caller warms the new stream up afterwards (`warmUp`), which ends `warmingUp`.
     private func subscribeStream(_ id: FolderID, since: UInt64, replaying: Bool) async throws {
         guard let uuid = watches[id]?.folder.uuid else { return }
         let markers = try await prepareMarkers(uuid)
@@ -877,6 +911,7 @@ public actor Watcher {
         watch.batch = WatchBatch(folderPath: watch.folder.path, rules: watch.batch.rules, timing: timing,
                                  replaying: replaying)
         watch.subscription = subscription
+        watch.status.warmingUp = true
         watch.pump = Task { [weak self] in
             for await delivery in subscription.deliveries {
                 guard let self else { return }
@@ -955,6 +990,7 @@ public actor Watcher {
         watches[id]?.status.state = .watching
         watches[id]?.batch.requestFullRescan("the event stream was restarted", at: .now)
         scheduleFlush(id)
+        await warmUp(id)
     }
 
     private func scheduleFlush(_ id: FolderID) {
@@ -1262,6 +1298,7 @@ public actor Watcher {
             watches[id]?.status.state = .failing(String(describing: error))
             return false
         }
+        await warmUp(id)
         return true
     }
 }

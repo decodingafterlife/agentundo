@@ -11,6 +11,7 @@ enum HistorySchema {
         migrator.registerMigration("v1", migrate: v1)
         migrator.registerMigration("v2", migrate: v2)
         migrator.registerMigration("v3", migrate: v3)
+        migrator.registerMigration("v4", migrate: v4)
         return migrator
     }
 
@@ -24,6 +25,7 @@ enum HistorySchema {
         static let entriesCurrent = "entries_current"
         static let entriesBySuperseded = "entries_by_superseded"
         static let entriesByStoredPath = "entries_by_stored_path"
+        static let sessionsByLastEvent = "sessions_by_last_event"
     }
 
     /// A checkpoint whose flush gave up waiting for the changes made just before it (the hook's
@@ -36,6 +38,36 @@ enum HistorySchema {
 
     /// A checkpoint lists the paths it shows at an older version because they changed after its
     /// marker before they could be copied (a JSON array of relative paths; NULL: none).
+    /// Agent sessions (Claude Code), one row per session id, updated by every hook event the agent
+    /// learns of (answered, or later from the missed-checkpoint spool), so a session's changes can
+    /// be grouped and a session whose hooks never reached the agent can be noticed. Snapshots keep
+    /// the prompt (turn) a checkpoint was asked for in.
+    static func v4(_ db: Database) throws {
+        try db.execute(sql: """
+            CREATE TABLE sessions (
+              session_id TEXT PRIMARY KEY NOT NULL,
+              agent TEXT NOT NULL,
+              first_event_at INTEGER NOT NULL,
+              last_event_at INTEGER NOT NULL,
+              -- From the newest event that gave one.
+              cwd TEXT,
+              -- The folder holding the session's transcript (its name and date only are ever looked
+              -- at, never its contents).
+              transcript_dir TEXT,
+              -- Every hook event, answered or missed (spooled).
+              hook_events INTEGER NOT NULL,
+              missed_events INTEGER NOT NULL DEFAULT 0,
+              last_prompt_id TEXT,
+              -- The newest session start's source: startup, resume, clear, compact or fork.
+              start_source TEXT,
+              -- The newest end of a turn (Stop).
+              stopped_at INTEGER
+            ) STRICT;
+            CREATE INDEX \(Index.sessionsByLastEvent) ON sessions(last_event_at);
+            ALTER TABLE snapshots ADD COLUMN prompt_id TEXT;
+            """)
+    }
+
     static func v3(_ db: Database) throws {
         try db.execute(sql: "ALTER TABLE snapshots ADD COLUMN approximate_paths TEXT")
     }

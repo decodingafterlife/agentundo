@@ -470,8 +470,18 @@ public actor AgentEngine {
                 folder: folder.id, label: label, sessionID: sessionID, agent: agent,
                 markerWait: fromHook ? configuration.hookMarkerWait : nil,
                 deadline: fromHook ? configuration.hookCheckpointDeadline : nil)))
+        case .sessions(let limit):
+            return .sessions(try await journal.sessions(limit: min(max(limit, 1), 10_000)).map(Self.info))
         case .hook(let request):
-            return .hook(try await hookCheckpoints(request, journal: journal, watcher: watcher))
+            let checkpoints: [SnapshotInfo]
+            do {
+                checkpoints = try await hookCheckpoints(request, journal: journal, watcher: watcher)
+            } catch {
+                await noteHookEvent(request, journal: journal)
+                throw error
+            }
+            await noteHookEvent(request, journal: journal)
+            return .hook(checkpoints)
         case .ignoreRules(let id):
             guard let folder = try await journal.folder(id) else { throw AgentError.notFound("folder \(id)") }
             return .ignoreRules(folder.ignoreRules)
@@ -594,7 +604,8 @@ public actor AgentEngine {
                     do {
                         return .success(try await watcher.checkpoint(
                             folder: target.folder.id, label: request.label(relativePath: target.relativePath),
-                            sessionID: request.sessionID, agent: "claude-code", markerWait: markerWait, deadline: deadline))
+                            sessionID: request.sessionID, agent: "claude-code", promptID: request.promptID,
+                            markerWait: markerWait, deadline: deadline))
                     } catch {
                         return .failure(error)
                     }
@@ -614,6 +625,25 @@ public actor AgentEngine {
         }
         if snapshots.isEmpty, let firstError { throw firstError }
         return snapshots.sorted { ($0.folderID ?? 0) < ($1.folderID ?? 0) }
+    }
+
+    /// Counts the hook event in its session (after its checkpoints, so changes recorded before them
+    /// count as before the event). A failure is reported, never the hook's answer.
+    private func noteHookEvent(_ request: HookRequest, journal: Journal) async {
+        var transcriptDirectory: String?
+        if let path = request.transcriptPath, path.hasPrefix("/"), let slash = path.lastIndex(of: "/") {
+            transcriptDirectory = slash == path.startIndex ? "/" : String(path[..<slash])
+        }
+        let event = SessionEvent(sessionID: request.sessionID, agent: "claude-code", time: configuration.clock.now(),
+                                 cwd: request.cwd, transcriptDirectory: transcriptDirectory, promptID: request.promptID,
+                                 startSource: request.event == .sessionStart ? request.source : nil,
+                                 endsTurn: request.event == .stop)
+        do {
+            try await journal.noteSessionEvent(event)
+        } catch {
+            engineLog.error("a hook event could not be counted in its session: \(String(describing: error), privacy: .public)")
+            await report(error)
+        }
     }
 
     private func resolve(_ path: String, journal: Journal) async throws -> (Folder, String) {
@@ -759,7 +789,7 @@ public actor AgentEngine {
         var storeInfo = stat()
         let storeDevice = stat(storeRoot, &storeInfo) == 0 ? storeInfo.st_dev : nil
         for folder in (try? await journal.folders()) ?? [] {
-            let state = Self.stateName(statuses[folder.id]?.state)
+            let state = Self.stateName(statuses[folder.id])
             var info = stat()
             let sameVolume = lstat(folder.path, &info) == 0 && info.st_dev == storeDevice
             checks.append(DoctorCheck(name: folder.path, ok: state == "watching" && sameVolume,
@@ -777,20 +807,27 @@ public actor AgentEngine {
     static func info(_ folder: Folder, _ status: Watcher.Status?) -> FolderInfo {
         var detail: String?
         if case .failing(let reason) = status?.state { detail = reason }
-        return FolderInfo(id: folder.id, path: folder.path, state: stateName(status?.state), detail: detail,
+        return FolderInfo(id: folder.id, path: folder.path, state: stateName(status), detail: detail,
                           addedAt: folder.addedAt)
     }
 
-    static func stateName(_ state: Watcher.State?) -> String {
-        switch state {
+    static func stateName(_ status: Watcher.Status?) -> String {
+        switch status?.state {
         case nil: "starting"
-        case .watching: "watching"
+        case .watching: status?.warmingUp == true ? "starting" : "watching"
         case .paused: "paused"
         case .missing: "missing"
         case .replaced: "replaced"
         case .accessDenied: "access_denied"
         case .failing: "failing"
         }
+    }
+
+    static func info(_ session: AgentSession) -> SessionInfo {
+        SessionInfo(sessionID: session.sessionID, agent: session.agent, firstEventAt: session.firstEventAt,
+                    lastEventAt: session.lastEventAt, cwd: session.cwd, hookEvents: session.hookEvents,
+                    missedEvents: session.missedEvents, startSource: session.startSource, stoppedAt: session.stoppedAt,
+                    checkpoints: session.checkpoints, folderIDs: session.folders, changedPaths: session.changedPaths)
     }
 
     static func info(_ snapshot: Snapshot) -> SnapshotInfo {

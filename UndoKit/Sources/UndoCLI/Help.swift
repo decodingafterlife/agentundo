@@ -71,6 +71,15 @@ enum Help {
 
             \(times)
             """,
+        "sessions": """
+            Usage: agentundo sessions [--limit <n>]
+
+            Lists agent sessions (Claude Code, through its hook), the newest first (20 by default):
+            when each ran, its hook events (missed ones are those the agent did not answer in time),
+            its checkpoints, the folders they are in, and how many paths changed in those folders
+            between its first and last hook event. Changes made meanwhile by anything else in those
+            folders are counted too.
+            """,
         "restore": """
             Usage: agentundo restore <path>... --at <time|snapshot:id|checkpoint:id|before-restore:id>
                                     [--dry-run] [--unlock] [--yes]

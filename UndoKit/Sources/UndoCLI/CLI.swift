@@ -26,6 +26,7 @@ public enum CLI {
         ("timeline", "list a folder's snapshots, or a file's versions"),
         ("restore", "put paths back as they were at a time or snapshot"),
         ("checkpoint", "record the folder's current state now"),
+        ("sessions", "list agent sessions and what each changed"),
         ("doctor", "check the installation"),
         ("help", "show help for a command"),
         ("version", "show the version"),
@@ -67,6 +68,7 @@ struct Session {
         case "timeline": return try await timeline(rest)
         case "restore": return try await restore(rest)
         case "checkpoint": return try await checkpoint(rest)
+        case "sessions": return try await sessions(rest)
         case "doctor": return try await doctor(rest)
         default: throw .usage("unknown command \(command); run `agentundo help`")
         }
@@ -312,6 +314,44 @@ struct Session {
             emit(history) { TimelineText.history(history, context: context) }
         default:
             throw unexpected(response)
+        }
+        return .success
+    }
+
+    private func sessions(_ arguments: [String]) async throws(CLIError) -> ExitCode {
+        guard let parsed = try parse("sessions", arguments, options: ["--limit"]) else { return .success }
+        guard parsed.positionals.isEmpty else { throw .usage("usage: agentundo sessions [--limit <n>]") }
+        var limit = 20
+        if let text = parsed.value("--limit") {
+            guard let value = Int(text), value > 0, value <= 10_000 else { throw .usage("--limit takes a number from 1 to 10000") }
+            limit = value
+        }
+        let response = try await call(.sessions(limit: limit))
+        guard case .sessions(let sessions) = response else { throw unexpected(response) }
+        var folders: [Int64: String] = [:]
+        if !json, sessions.contains(where: { !$0.folderIDs.isEmpty }), case .folders(let list) = try await call(.listFolders) {
+            for folder in list { folders[folder.id] = folder.path }
+        }
+        emit(sessions) {
+            guard !sessions.isEmpty else {
+                return "No agent sessions yet. Sessions appear once the Claude Code hook has run."
+            }
+            var lines: [String] = []
+            for session in sessions {
+                var counts = ["\(session.hookEvents) hook event\(session.hookEvents == 1 ? "" : "s")"
+                              + (session.missedEvents > 0 ? " (\(session.missedEvents) missed)" : "")]
+                counts.append("\(session.checkpoints) checkpoint\(session.checkpoints == 1 ? "" : "s")")
+                counts.append("\(session.changedPaths) path\(session.changedPaths == 1 ? "" : "s") changed")
+                lines.append("\(session.agent) session \(session.sessionID)")
+                lines.append("  from \(when(session.firstEventAt)) to \(when(session.lastEventAt))"
+                             + (session.startSource.map { " (\($0))" } ?? ""))
+                if let cwd = session.cwd { lines.append("  in \(shown(cwd))") }
+                lines.append("  " + counts.joined(separator: ", "))
+                let names = session.folderIDs.map { folders[$0].map(shown) ?? "folder \($0)" }
+                if !names.isEmpty { lines.append("  folders: " + names.joined(separator: ", ")) }
+            }
+            if sessions.count >= limit { lines.append("(showing \(limit); use --limit for more)") }
+            return lines.joined(separator: "\n")
         }
         return .success
     }
