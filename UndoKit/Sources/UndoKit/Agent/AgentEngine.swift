@@ -831,10 +831,13 @@ public actor AgentEngine {
     }
 
     static func info(_ snapshot: Snapshot) -> SnapshotInfo {
-        SnapshotInfo(id: snapshot.id, folderID: snapshot.folderID, createdAt: snapshot.createdAt,
+        var info = SnapshotInfo(id: snapshot.id, folderID: snapshot.folderID, createdAt: snapshot.createdAt,
                      trigger: snapshot.trigger.rawValue, label: snapshot.label, sessionID: snapshot.sessionID,
                      approximate: snapshot.approximate,
-                     approximatePaths: snapshot.approximatePaths.isEmpty ? nil : snapshot.approximatePaths)
+                     approximatePaths: snapshot.approximatePaths.isEmpty ? nil : snapshot.approximatePaths,
+                     approximateReasons: snapshot.approximateReasons.isEmpty ? nil : snapshot.approximateReasons)
+        info.approximateReason = snapshot.approximateReason
+        return info
     }
 
     static func agentError(_ error: any Error) -> AgentError {

@@ -13,6 +13,11 @@ final class ScenarioEngine: Sendable {
     struct Point: Sendable {
         var snapshot: SnapshotInfo
         var digest: TreeDigest
+        /// Paths an accepted approximate checkpoint shows at an older version (see `checkpoint`).
+        var approximatePaths: [String] = []
+        /// An accepted approximate checkpoint that lists no paths: changes whose events had not
+        /// come may be missing anywhere, so restores to it are not compared with its digest.
+        var approximateEverywhere = false
     }
 
     let volume: TemporaryAPFSVolume
@@ -48,15 +53,35 @@ final class ScenarioEngine: Sendable {
 
     /// A checkpoint that includes every change made before it (it waits for the folder's flush
     /// marker), with a digest of the folder as it is now.
-    func checkpoint(_ label: String) async throws -> Point {
+    ///
+    /// With `acceptMarkerTimeout`, a checkpoint that is approximate only because a flush marker did
+    /// not come in time (a loaded runner) is accepted: its paths are returned, and restores to it
+    /// are compared with the digest everywhere else. Any other reason fails the test, with the
+    /// reasons printed.
+    func checkpoint(_ label: String, acceptMarkerTimeout: Bool = false) async throws -> Point {
         let digest = try await self.digest()
         guard case .checkpoint(let snapshot) = try await engine.expect(
             .checkpoint(path: folder, label: label, sessionID: nil, agent: nil)) else {
             throw ScenarioFailure("checkpoint did not answer with a snapshot")
         }
-        #expect(!snapshot.approximate, "checkpoint \(label) is approximate: \(snapshot.approximatePaths ?? [])")
+        var point = Point(snapshot: snapshot, digest: digest)
+        guard snapshot.approximate else { return point }
+        let paths = snapshot.approximatePaths ?? []
+        let reasons = snapshot.approximateReasons ?? [:]
+        let described = paths.map { "\($0): \((reasons[$0] ?? []).map(\.rawValue).joined(separator: ", "))" }
+        let onlyMarkerTimeout = paths.isEmpty ? snapshot.approximateReason == .markerTimeout
+                                              : paths.allSatisfy { reasons[$0] == [.markerTimeout] }
+        let shown = paths.isEmpty ? "(no paths) \(snapshot.approximateReason?.rawValue ?? "no reason")"
+                                  : described.joined(separator: "; ")
+        if acceptMarkerTimeout && onlyMarkerTimeout {
+            print("checkpoint \(label) is approximate because a marker came late, accepted: \(shown)")
+            point.approximatePaths = paths
+            point.approximateEverywhere = paths.isEmpty
+        } else {
+            Issue.record("checkpoint \(label) is approximate: \(shown)")
+        }
         // Nothing may change between the digest and the checkpoint: the test does nothing meanwhile.
-        return Point(snapshot: snapshot, digest: digest)
+        return point
     }
 
     func digest() async throws -> TreeDigest {

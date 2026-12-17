@@ -133,7 +133,7 @@ struct TimelineText {
                     + "  " + Format.ago(snapshot.createdAt, now: now).padding(toLength: 16, withPad: " ", startingAt: 0)
                     + Self.triggerName(snapshot.trigger)
                 if let label = snapshot.label { line += "  \"\(label)\"" }
-                let note = snapshot.approximate ? Format.approximateNote(snapshot.approximatePaths) : []
+                let note = snapshot.approximate ? Format.approximateNote(snapshot) : []
                 if let first = note.first { line += "  " + first }
                 lines.append(line)
                 lines += note.dropFirst().map { "          " + $0 }

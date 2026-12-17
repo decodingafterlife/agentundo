@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import UndoIPC
 
 /// Takes snapshots of watched folders: clones what changed into the store and records it in the
 /// history, following the crash-safe order (pending row, `.partial` directory, publish, record).
@@ -170,13 +171,16 @@ public actor SnapshotStore {
     /// capture still running records after it. `approximatePaths` are paths whose newest changes
     /// it does not include (see `Snapshot.approximatePaths`).
     public func recordCheckpoint(folder: FolderID, label: String?, sessionID: String?, agent: String?,
-                                 promptID: String? = nil, approximate: Bool, approximatePaths: [String] = []) async throws
-        -> Snapshot
+                                 promptID: String? = nil, approximate: Bool, approximatePaths: [String] = [],
+                                 approximateReasons: [String: [ApproximateReason]] = [:],
+                                 approximateReason: ApproximateReason? = nil) async throws -> Snapshot
     {
         var draft = SnapshotDraft(folderID: folder, trigger: .checkpoint, label: label, sessionID: sessionID, agent: agent,
                                   entries: [], approximate: approximate || !approximatePaths.isEmpty,
                                   approximatePaths: approximatePaths)
         draft.promptID = promptID
+        draft.approximateReasons = approximateReasons
+        draft.approximateReason = approximateReason
         return try await journal.record(draft)
     }
 

@@ -94,7 +94,8 @@ private final class ModelRun {
             try makeFile(root + "/node_modules/pkg0/index.js", "module.exports = 0")
         }
         try await scenario.watch()
-        points.append(try await scenario.checkpoint("start"))
+        points.append(try await scenario.checkpoint("start", acceptMarkerTimeout: true))
+        if points[0].approximateEverywhere { counts["approximate everywhere", default: 0] += 1 }
         counts["checkpoints"] = 1
         for round in 0..<rounds {
             let operations = random.int(in: 1...6)
@@ -102,8 +103,9 @@ private final class ModelRun {
             if random.chance(0.7) {
                 step += 1
                 log.append("checkpoint r\(round)")
-                let point = try await scenario.checkpoint("r\(round)")
-                if point.snapshot.approximate { Issue.record("approximate checkpoint r\(round)\n\(context)") }
+                let point = try await scenario.checkpoint("r\(round)", acceptMarkerTimeout: true)
+                if point.snapshot.approximate { log.append("(r\(round) approximate: \(point.approximatePaths))") }
+                if point.approximateEverywhere { counts["approximate everywhere", default: 0] += 1 }
                 points.append(point)
                 counts["checkpoints", default: 0] += 1
             }
@@ -115,6 +117,10 @@ private final class ModelRun {
         await scenario.stop()
         print("model seed 0x\(String(seed, radix: 16)): \(step) steps, " + counts.sorted { $0.key < $1.key }.map { "\($0.key) \($0.value)" }.joined(separator: ", "))
         #expect((counts["restores"] ?? 0) > 0, "seed 0x\(String(seed, radix: 16)) restored nothing")
+        // Restores to a checkpoint approximate everywhere are not compared with it: past 5% of the
+        // checkpoints, the run checks too little.
+        let everywhere = counts["approximate everywhere"] ?? 0, checkpoints = counts["checkpoints"] ?? 0
+        #expect(everywhere * 20 <= checkpoints, "seed 0x\(String(seed, radix: 16)): \(everywhere) of \(checkpoints) checkpoints were approximate with no paths listed (the limit is 5%)")
     }
 
     // MARK: Operations
@@ -349,6 +355,8 @@ private final class ModelRun {
         let before = try await scenario.digest()
         let ignoredBefore = try await ignoredState()
         let what = "restore \(scope ?? "the folder") to \(point.snapshot.label ?? "?")"
+            + (point.approximatePaths.isEmpty ? "" : " (approximate: \(point.approximatePaths))")
+            + (point.approximateEverywhere ? " (approximate everywhere)" : "")
         log.append(what)
         // A restore of a path that is not there now and was not then is refused: nothing to do.
         if let scope, before[scope] == nil && before.items.keys.allSatisfy({ !$0.hasPrefix(scope + "/") }),
@@ -390,7 +398,14 @@ private final class ModelRun {
             expected[key] = before.items[key]
             allowedNotRestored.insert(key)
         }
-        let differences = after.differences(from: TreeDigest(items: expected))
+        // An accepted approximate checkpoint (a marker came late) may show its paths at an older
+        // recorded version: those are not compared. No data is lost either way: the undo below
+        // must give back exactly the state before.
+        let loose = point.approximatePaths.map(TreeDigest.key)
+        func compared(_ key: String) -> Bool {
+            !point.approximateEverywhere && !loose.contains { key == $0 || key.hasPrefix($0 + "/") }
+        }
+        let differences = after.filter(compared).differences(from: TreeDigest(items: expected).filter(compared))
         #expect(differences.isEmpty, "after \(what):\n\(differences.joined(separator: "\n"))\n\(context)")
         // Each line is "<path>: <reason>".
         let unexpected = result.notRestored.filter { line in

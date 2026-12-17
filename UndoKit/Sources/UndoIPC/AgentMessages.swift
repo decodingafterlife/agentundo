@@ -117,6 +117,26 @@ public enum AgentResponse: Codable, Sendable, Equatable {
     case sessions([SessionInfo])
 }
 
+/// Why a checkpoint shows a path at an older version (`SnapshotInfo.approximateReasons`).
+public enum ApproximateReason: String, Codable, Sendable, Comparable, CaseIterable {
+    /// A flush marker did not come in time (the checkpoint's own, or the one that tells whether a
+    /// deletion was before it): the change may well be older than the checkpoint.
+    case markerTimeout = "marker_timeout"
+    /// Events were lost after the marker: a deletion cannot be placed before or after it.
+    case eventsLost = "events_lost"
+    /// The path has an event after the marker.
+    case laterEvent = "later_event"
+    /// The item's change time is not earlier than the marker's.
+    case changedAfterMarker = "changed_after_marker"
+    /// The marker came but its changes were not recorded by the checkpoint's deadline.
+    case notRecordedInTime = "not_recorded_in_time"
+    /// The folder was not streaming events (paused, missing, unreadable) or stayed busy with
+    /// another operation past the deadline.
+    case notStreaming = "not_streaming"
+
+    public static func < (a: Self, b: Self) -> Bool { a.rawValue < b.rawValue }
+}
+
 /// An agent session, from its hook events and the history.
 public struct SessionInfo: Codable, Sendable, Equatable {
     public var sessionID: String
@@ -272,10 +292,17 @@ public struct SnapshotInfo: Codable, Sendable, Equatable {
     /// version recorded before it, not at its marker: they changed after the marker before they
     /// could be copied, or were not recorded in time. Nil when there are none.
     public var approximatePaths: [String]?
+    /// Why each approximate path is approximate (kept in the history; none for checkpoints recorded
+    /// before reasons were kept).
+    public var approximateReasons: [String: [ApproximateReason]]?
+    /// Why the checkpoint is approximate when it lists no paths (changes whose events had not come
+    /// may be missing anywhere in the folder).
+    public var approximateReason: ApproximateReason?
 
     public init(id: Int64, folderID: Int64?, createdAt: Date, trigger: String, label: String?, sessionID: String?,
                 missedCheckpoints: [MissedCheckpointInfo] = [], approximate: Bool = false,
-                approximatePaths: [String]? = nil) {
+                approximatePaths: [String]? = nil, approximateReasons: [String: [ApproximateReason]]? = nil) {
+        self.approximateReasons = approximateReasons
         self.approximate = approximate
         self.approximatePaths = approximatePaths
         self.id = id

@@ -249,6 +249,7 @@ struct DiskFullTests {
             let still = try await watcher.checkpoint(folder: folder.id, label: "still full", sessionID: nil, agent: nil,
                                                      deadline: .seconds(2))
             #expect(still.approximate && still.approximatePaths == ["a.txt"], "\(still)")
+            #expect(still.approximateReasons == ["a.txt": [.notRecordedInTime]], "\(still)")
 
             full.isOn = false
             let space = try await watcher.checkpoint(folder: folder.id, label: "space", sessionID: nil, agent: nil)

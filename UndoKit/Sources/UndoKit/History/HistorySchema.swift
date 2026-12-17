@@ -12,6 +12,7 @@ enum HistorySchema {
         migrator.registerMigration("v2", migrate: v2)
         migrator.registerMigration("v3", migrate: v3)
         migrator.registerMigration("v4", migrate: v4)
+        migrator.registerMigration("v5", migrate: v5)
         return migrator
     }
 
@@ -42,6 +43,15 @@ enum HistorySchema {
     /// learns of (answered, or later from the missed-checkpoint spool), so a session's changes can
     /// be grouped and a session whose hooks never reached the agent can be noticed. Snapshots keep
     /// the prompt (turn) a checkpoint was asked for in.
+    /// Why a checkpoint is approximate: per listed path, a JSON object of path to reason codes
+    /// (`ApproximateReason` raw values); for one that lists no paths, a single code. NULL: none.
+    static func v5(_ db: Database) throws {
+        try db.execute(sql: """
+            ALTER TABLE snapshots ADD COLUMN approximate_reasons TEXT;
+            ALTER TABLE snapshots ADD COLUMN approximate_reason TEXT;
+            """)
+    }
+
     static func v4(_ db: Database) throws {
         try db.execute(sql: """
             CREATE TABLE sessions (

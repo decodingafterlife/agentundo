@@ -439,6 +439,10 @@ public actor Journal {
         let clock = clock
         let approximatePaths: String? = draft.approximatePaths.isEmpty
             ? nil : String(decoding: try JSONEncoder().encode(draft.approximatePaths), as: UTF8.self)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let approximateReasons: String? = draft.approximateReasons.isEmpty ? nil : String(
+            decoding: try encoder.encode(draft.approximateReasons.mapValues { $0.map(\.rawValue) }), as: UTF8.self)
         return try await pool.write { db in
             var caseSensitive = false
             if let folderID = draft.folderID {
@@ -459,11 +463,11 @@ public actor Journal {
             let createdAt = max(DatabaseTime.nanoseconds(clock.now()), latest)
             try db.execute(sql: """
                 INSERT INTO snapshots (uuid, folder_id, created_at, trigger, label, session_id, agent, approximate,
-                  approximate_paths, prompt_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  approximate_paths, prompt_id, approximate_reasons, approximate_reason)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, arguments: [draft.uuid, draft.folderID, createdAt, draft.trigger.rawValue,
                                  draft.label, draft.sessionID, draft.agent, draft.approximate,
-                                 approximatePaths, draft.promptID])
+                                 approximatePaths, draft.promptID, approximateReasons, draft.approximateReason?.rawValue])
             let snapshotID = db.lastInsertedRowID
             try db.execute(sql: "DELETE FROM pending_snapshots WHERE uuid = ?", arguments: [draft.uuid])
             if let restore = draft.finishesRestore {

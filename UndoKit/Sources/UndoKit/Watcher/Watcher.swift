@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import os
+import UndoIPC
 
 private let watcherRestoreLog = Logger(subsystem: "io.github.decodingafterlife.undokit", category: "watcher")
 
@@ -100,6 +101,8 @@ public actor Watcher {
         /// it: a capture found them changed after the marker. It shows them at their version recorded
         /// before it, and lists them.
         var heldBack: [String: String] = [:]
+        /// Why each held-back path (by path key) was held back.
+        var reasons: [String: Set<ApproximateReason>] = [:]
         /// The newest review marker's event ID.
         var lastMarker: UInt64 = 0
     }
@@ -468,14 +471,16 @@ public actor Watcher {
         async throws -> Snapshot
     {
         let deadline = ContinuousClock.now + (limit ?? timing.flushDeadline)
-        func recordNow(_ paths: [String]) async throws -> Snapshot {
+        func recordNow(_ paths: [String], _ reason: ApproximateReason) async throws -> Snapshot {
             try await store.recordCheckpoint(folder: id, label: label, sessionID: sessionID, agent: agent,
-                                             promptID: promptID, approximate: true, approximatePaths: paths)
+                                             promptID: promptID, approximate: true, approximatePaths: paths,
+                                             approximateReasons: reasons(for: paths, folder: id, otherwise: reason),
+                                             approximateReason: paths.isEmpty ? reason : nil)
         }
-        guard watches[id] != nil else { return try await recordNow([]) }
+        guard watches[id] != nil else { return try await recordNow([], .notStreaming) }
         // Another operation on the folder (a long restore) outlasting the deadline: recorded now, before
         // what it records.
-        guard await takeTurn(id, until: deadline) else { return try await recordNow(pendingPaths(id)) }
+        guard await takeTurn(id, until: deadline) else { return try await recordNow(pendingPaths(id), .notStreaming) }
         defer { endTurn(id) }
         // A failing folder is tried again: its cause (a full disk) may be gone. If its capture fails
         // again, the checkpoint is approximate, as for any capture that fails during it.
@@ -486,7 +491,7 @@ public actor Watcher {
         }
         guard let watch = watches[id], let subscription = watch.subscription, streaming else {
             // Not streaming (paused, missing, unreadable): nothing pending can be told apart.
-            return try await recordNow(pendingPaths(id))
+            return try await recordNow(pendingPaths(id), .notStreaming)
         }
         nextFlushToken += 1
         let token = nextFlushToken
@@ -508,11 +513,12 @@ public actor Watcher {
             let snapshot: Snapshot
             if complete, let pending = watches[id]?.checkpoint {
                 let held = Self.outermostPaths(Array(pending.heldBack.values), caseSensitive: watch.folder.caseSensitive)
-                snapshot = try await store.recordCheckpoint(folder: id, label: label, sessionID: sessionID, agent: agent,
-                                                            promptID: promptID, approximate: !held.isEmpty,
-                                                            approximatePaths: held)
+                snapshot = try await store.recordCheckpoint(
+                    folder: id, label: label, sessionID: sessionID, agent: agent, promptID: promptID,
+                    approximate: !held.isEmpty, approximatePaths: held,
+                    approximateReasons: reasons(for: held, folder: id, otherwise: .notRecordedInTime))
             } else {
-                snapshot = try await recordNow(pendingPaths(id))
+                snapshot = try await recordNow(pendingPaths(id), marker == nil ? .markerTimeout : .notRecordedInTime)
             }
             releaseCheckpoint(id, token)
             return snapshot
@@ -567,6 +573,31 @@ public actor Watcher {
     /// Paths with changes not recorded yet (the batch, the running capture, what a checkpoint holds),
     /// outermost only and at most 1,000; empty when a whole-folder rescan is pending (they cannot be
     /// named).
+    /// Why each listed path is approximate: the reasons recorded for it and everything below it
+    /// when it was held back, else `otherwise` (why the checkpoint could not wait for it).
+    private func reasons(for paths: [String], folder id: FolderID, otherwise: ApproximateReason)
+        -> [String: [ApproximateReason]]
+    {
+        let recorded = watches[id]?.checkpoint?.reasons ?? [:]
+        let caseSensitive = watches[id]?.folder.caseSensitive ?? false
+        var result: [String: [ApproximateReason]] = [:]
+        for path in paths {
+            var found = Set<ApproximateReason>()
+            if let key = try? PathKey.key(for: path, caseSensitive: caseSensitive) {
+                for (held, why) in recorded where held == key || held.hasPrefix(key + "/") { found.formUnion(why) }
+            }
+            result[path] = found.isEmpty ? [otherwise] : found.sorted()
+        }
+        return result
+    }
+
+    /// Records why a review holds a path back.
+    private func noteHeldBack(_ id: FolderID, _ path: String, _ reason: ApproximateReason) {
+        guard let caseSensitive = watches[id]?.folder.caseSensitive, watches[id]?.checkpoint != nil,
+              let key = try? PathKey.key(for: path, caseSensitive: caseSensitive) else { return }
+        watches[id]?.checkpoint?.reasons[key, default: []].insert(reason)
+    }
+
     private func pendingPaths(_ id: FolderID) -> [String] {
         guard let watch = watches[id] else { return [] }
         var paths = watch.batch.pendingPaths
@@ -668,6 +699,7 @@ public actor Watcher {
                 continue  // only its contents changed
             } else {
                 later.append(entry.relativePath)
+                noteHeldBack(id, entry.relativePath, .changedAfterMarker)
             }
         }
         guard !deletions.isEmpty else { return later }
@@ -679,7 +711,11 @@ public actor Watcher {
         }
         // Recorded meanwhile: this capture records after the checkpoint.
         guard let current = watches[id]?.checkpoint, current.token == pending.token else { return [] }
-        guard reviewed != nil, current.marker != nil, !current.laterUnknown else { return later + deletions }
+        guard reviewed != nil, current.marker != nil, !current.laterUnknown else {
+            let reason: ApproximateReason = reviewed == nil || current.marker == nil ? .markerTimeout : .eventsLost
+            for path in deletions { noteHeldBack(id, path, reason) }
+            return later + deletions
+        }
         // An item deleted after the marker has an event of its own (or one below it, for a folder).
         // An event on a folder above it says only that the folder changed: if the folder itself
         // changed after the marker it is held back, and with it everything below it. Not when only
@@ -691,7 +727,10 @@ public actor Watcher {
                 later.append(path)
                 continue
             }
-            if laterKeys.contains(where: { $0 == key || $0.hasPrefix(key + "/") }) { later.append(path) }
+            if laterKeys.contains(where: { $0 == key || $0.hasPrefix(key + "/") }) {
+                later.append(path)
+                noteHeldBack(id, path, .laterEvent)
+            }
         }
         return later
     }

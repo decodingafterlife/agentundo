@@ -1,6 +1,7 @@
 import Foundation
 import GRDB
 import Testing
+import UndoIPC
 @testable import UndoKit
 import UndoTestSupport
 
@@ -44,6 +45,37 @@ private func dir(_ path: String, movedFrom: String? = nil) -> EntryDraft {
 
 @Suite("History database", .timeLimit(.minutes(5)))
 struct JournalTests {
+    @Test("a checkpoint's reasons for being approximate are kept: per path, or one for the checkpoint; a code this build does not know is left out")
+    func approximateReasonsKept() async throws {
+        let fixture = try await JournalFixture.make()
+        let journal = fixture.journal
+        let folder = try await journal.addFolder(path: "/tmp/project", caseSensitive: false)
+        var draft = SnapshotDraft(folderID: folder.id, trigger: .checkpoint, label: "r7", entries: [], approximate: true,
+                                  approximatePaths: ["a/d/h", "b"])
+        draft.approximateReasons = ["a/d/h": [.markerTimeout], "b": [.changedAfterMarker, .laterEvent]]
+        let recorded = try await journal.record(draft)
+        var whole = SnapshotDraft(folderID: folder.id, trigger: .checkpoint, label: "r8", entries: [], approximate: true)
+        whole.approximateReason = .markerTimeout
+        let wholeRecorded = try await journal.record(whole)
+        let plain = try await journal.record(SnapshotDraft(folderID: folder.id, trigger: .checkpoint, entries: []))
+
+        let read = try #require(try await journal.snapshot(recorded.id))
+        #expect(read.approximateReasons == ["a/d/h": [.markerTimeout], "b": [.changedAfterMarker, .laterEvent]])
+        #expect(read.approximateReason == nil)
+        #expect(try await journal.snapshot(wholeRecorded.id)?.approximateReason == .markerTimeout)
+        let none = try #require(try await journal.snapshot(plain.id))
+        #expect(none.approximateReasons.isEmpty && none.approximateReason == nil)
+
+        try await journal.withWriter { db in
+            try db.execute(sql: """
+                UPDATE snapshots SET approximate_reasons = '{"b":["from_a_newer_build","later_event"]}',
+                  approximate_reason = 'from_a_newer_build' WHERE id = ?
+                """, arguments: [recorded.id])
+        }
+        let newer = try #require(try await journal.snapshot(recorded.id))
+        #expect(newer.approximateReasons == ["b": [.laterEvent]] && newer.approximateReason == nil)
+    }
+
     @Test("WAL, full sync with barrier flushes, foreign keys and our application id")
     func databaseSettings() async throws {
         let fixture = try await JournalFixture.make()

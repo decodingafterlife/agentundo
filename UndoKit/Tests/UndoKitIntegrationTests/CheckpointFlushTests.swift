@@ -111,24 +111,35 @@ struct CheckpointFlushTests {
         _ = try await engine.expect(.watch(path: watched, requestID: nil))
         _ = try await engine.expect(.checkpoint(path: watched, label: "settle", sessionID: nil, agent: "cli"))
         source.withholdFlushes = true
+        // An event that comes while the marker is awaited: it cannot be told to be before or after it.
+        let late = Task {
+            try await Task.sleep(for: .milliseconds(30))
+            try Data("late".utf8).write(to: URL(fileURLWithPath: watched + "/late.txt"))
+            source.send([.itemCreated, .itemIsFile], folder: watched, ["late.txt"])
+        }
 
         var start = ContinuousClock.now
+        defer { late.cancel() }
         guard case .checkpoint(let hook) = try await engine.expect(
             .checkpoint(path: watched, label: "before: rm -rf dist", sessionID: "s1", agent: "claude-code"))
         else { Issue.record("no checkpoint"); return }
         let hookTime = ContinuousClock.now - start
         #expect(hook.approximate)
+        #expect(hook.approximatePaths == ["late.txt"] && hook.approximateReasons == ["late.txt": [.markerTimeout]], "\(hook)")
         #expect(hookTime >= .milliseconds(100))  // the 150 ms budget is checked on the startup volume below
 
         start = ContinuousClock.now
         guard case .checkpoint(let cli) = try await engine.expect(.checkpoint(path: watched, label: nil, sessionID: nil, agent: "cli"))
         else { Issue.record("no checkpoint"); return }
         #expect(cli.approximate)
+        #expect(cli.approximateReason == .markerTimeout
+                || (cli.approximateReasons?.values.allSatisfy { $0 == [.markerTimeout] } ?? false), "\(cli)")
         #expect(ContinuousClock.now - start >= .milliseconds(400))
 
         guard case .timeline(let timeline) = try await engine.expect(.timeline(path: watched, since: nil, until: nil, limit: 10))
         else { Issue.record("no timeline"); return }
         #expect(timeline.snapshots.first { $0.id == hook.id }?.approximate == true)
+        #expect(timeline.snapshots.first { $0.id == hook.id }?.approximateReasons == ["late.txt": [.markerTimeout]])
         #expect(timeline.snapshots.filter { $0.label == "settle" }.allSatisfy { !$0.approximate })
         await engine.stop()
     }

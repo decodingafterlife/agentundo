@@ -117,7 +117,7 @@ struct HistoryStartupTests {
         let again = try await Journal.open(at: temp.database, clock: clock, migrator: futureMigrator)
         #expect(try await again.integrityCheck() == ["ok"])
         let applied = try await again.withReader { try futureMigrator.appliedIdentifiers($0) }
-        #expect(applied == ["v1", "v2", "v3", "v4", "v999"])
+        #expect(applied == ["v1", "v2", "v3", "v4", "v5", "v999"])
         try await again.close()
     }
 
@@ -282,7 +282,7 @@ struct HistoryStartupTests {
             (try HistorySchema.migrator.appliedIdentifiers(db), try Int.fetchOne(db, sql: "SELECT count(*) FROM folders"))
         }
         try queue.close()
-        #expect(applied == ["v1", "v2", "v3", "v4"])
+        #expect(applied == ["v1", "v2", "v3", "v4", "v5"])
         #expect(folders == 1)
         // A new database has nothing to lose: no backup.
         let fresh = try TemporaryLocations()

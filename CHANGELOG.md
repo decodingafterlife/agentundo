@@ -92,6 +92,9 @@
   commit, restore change or deletion in a baseline, capture, restore or cleanup (or at a random
   time), and every restart is audited: nothing half-made, every snapshot exactly the folder when it
   was taken, every copy present, nothing lost by a restore. Seeded steps on push, every step nightly.
+- An approximate checkpoint keeps why it is approximate (a marker that came late, lost events, a
+  later event or change, or changes not recorded by its deadline); `agentundo timeline` shows the
+  codes next to "approximate".
 - `agentundo sessions` lists Claude Code sessions: when each ran, its hook events (missed ones
   too), its checkpoints and folders, and how many paths changed in those folders while it ran.
 - The first hook checkpoint after the agent starts (login, restart, update) is complete: each

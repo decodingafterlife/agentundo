@@ -1,4 +1,5 @@
 import Foundation
+import UndoIPC
 
 /// Text formatting for readable output.
 enum Format {
@@ -89,14 +90,18 @@ enum Format {
     }
 
     /// What an approximate checkpoint's note says, and the paths it shows at an older version
-    /// (relative to the folder, at most `limit`).
-    static func approximateNote(_ paths: [String]?, limit: Int = 10) -> [String] {
-        guard let paths, !paths.isEmpty else {
-            return ["(approximate: changes from its last moments may be in the next snapshot)"]
+    /// (relative to the folder, at most `limit`), each with its reason codes in brackets.
+    static func approximateNote(_ snapshot: SnapshotInfo, limit: Int = 10) -> [String] {
+        let codes = { (reasons: [ApproximateReason]) in
+            reasons.isEmpty ? "" : " [" + reasons.map(\.rawValue).joined(separator: ",") + "]"
+        }
+        guard let paths = snapshot.approximatePaths, !paths.isEmpty else {
+            return ["(approximate\(codes(snapshot.approximateReason.map { [$0] } ?? [])): "
+                    + "changes from its last moments may be in the next snapshot)"]
         }
         var lines = ["(approximate: \(plural(paths.count, "path")) changed after it before they could be copied, or were "
                      + "not recorded in time; shown at their last version before it:"]
-        lines += paths.prefix(limit).map { "  " + shellWord($0, home: "/") }
+        lines += paths.prefix(limit).map { "  " + shellWord($0, home: "/") + codes(snapshot.approximateReasons?[$0] ?? []) }
         if paths.count > limit { lines.append("  and \(count(paths.count - limit)) more") }
         lines[lines.count - 1] += ")"
         return lines

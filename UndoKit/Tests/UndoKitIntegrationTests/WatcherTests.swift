@@ -443,6 +443,7 @@ struct ScriptedWatcherTests {
                                                         deadline: .milliseconds(500))
             #expect(ContinuousClock.now - start < .milliseconds(1_500), "the limit was not kept")
             #expect(snapshot.approximate && snapshot.approximatePaths == ["dir/a.txt"], "\(snapshot)")
+            #expect(snapshot.approximateReasons == ["dir/a.txt": [.notRecordedInTime]], "\(snapshot)")
 
             // The agent's command runs; then the held copy goes on and finds the folder gone.
             try FileManager.default.removeItem(atPath: fixture.path("dir"))
@@ -492,6 +493,7 @@ struct ScriptedWatcherTests {
             gate.release()
             let snapshot = try await checkpoint.value
             #expect(snapshot.approximate && snapshot.approximatePaths == ["b.txt"], "\(snapshot)")
+            #expect(snapshot.approximateReasons == ["b.txt": [.changedAfterMarker]], "\(snapshot)")
             try await watcher.flush(folder: folder.id)
             #expect(try await fixture.journal.history(of: "b.txt").last.map { $0.snapshotID > snapshot.id } == true)
             await watcher.stop()
@@ -539,6 +541,8 @@ struct ScriptedWatcherTests {
             gate.release()
             let snapshot = try await checkpoint.value
             #expect(snapshot.approximate && snapshot.approximatePaths.contains("other.txt"), "\(snapshot)")
+            #expect(Set(snapshot.approximateReasons.keys) == Set(snapshot.approximatePaths), "\(snapshot)")
+            #expect(!snapshot.approximateReasons.values.joined().contains(.markerTimeout), "\(snapshot)")
             try await watcher.flush(folder: folder.id)
             await watcher.stop()
 
@@ -590,6 +594,7 @@ struct ScriptedWatcherTests {
             gate.release()
             let snapshot = try await checkpoint.value
             #expect(snapshot.approximate && snapshot.approximatePaths == ["dir/b.txt"], "\(snapshot)")
+            #expect(snapshot.approximateReasons == ["dir/b.txt": [.laterEvent]], "\(snapshot)")
             try await watcher.flush(folder: folder.id)
             #expect(try await fixture.journal.history(of: "dir/b.txt").last.map { $0.kind == .deleted && $0.snapshotID > snapshot.id } == true)
             await watcher.stop()
@@ -664,6 +669,8 @@ struct ScriptedWatcherTests {
             let snapshot = try await checkpoint.value
             // Both ends of the rename are after the marker: listed, shown as they were before.
             #expect(snapshot.approximate && snapshot.approximatePaths == ["dir", "moved"], "\(snapshot)")
+            #expect(Set(snapshot.approximateReasons.keys) == ["dir", "moved"], "\(snapshot)")
+            #expect(!snapshot.approximateReasons.values.joined().contains(.markerTimeout), "\(snapshot)")
             try await watcher.flush(folder: folder.id)
             await watcher.stop()
 

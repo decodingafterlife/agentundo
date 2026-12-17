@@ -302,6 +302,23 @@ struct CLIFormatTests {
         #expect(lines[1].hasSuffix("checkpoint  \"before: rm -rf dist\"  (approximate: changes from its last moments may be in the next snapshot)"))
         #expect(lines[4].contains("first copy"))
     }
+
+    @Test("timeline: an approximate checkpoint shows its reason codes, per path or for the whole checkpoint")
+    func approximateReasons() {
+        let now = CLITestTimes.now
+        var withPaths = SnapshotInfo(id: 3, folderID: 1, createdAt: now - 30, trigger: "checkpoint", label: "r7", sessionID: nil,
+                                     approximate: true, approximatePaths: ["a/d/h", "b.txt"],
+                                     approximateReasons: ["a/d/h": [.markerTimeout], "b.txt": [.changedAfterMarker, .laterEvent]])
+        var none = SnapshotInfo(id: 2, folderID: 1, createdAt: now - 60, trigger: "checkpoint", label: "r6", sessionID: nil,
+                                approximate: true)
+        none.approximateReason = .markerTimeout
+        withPaths.missedCheckpoints = []
+        let timeline = TimelineInfo(folderPath: "/w", snapshots: [withPaths, none], gaps: [])
+        let text = TimelineText(timeline: timeline, context: FakeTerminal().context(interactive: false), limit: 50).text
+        #expect(text.contains("  a/d/h [marker_timeout]\n"), "\(text)")
+        #expect(text.contains("  b.txt [changed_after_marker,later_event])"), "\(text)")
+        #expect(text.contains("\"r6\"  (approximate [marker_timeout]: changes from its last moments"), "\(text)")
+    }
 }
 
 // MARK: Commands

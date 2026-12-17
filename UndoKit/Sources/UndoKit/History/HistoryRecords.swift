@@ -1,5 +1,6 @@
 import Foundation
 import GRDB
+import UndoIPC
 
 public typealias FolderID = Int64
 public typealias SnapshotID = Int64
@@ -119,6 +120,11 @@ public struct Snapshot: Sendable, Equatable {
     /// before it, not at their state at its marker: they changed after the marker before they could
     /// be copied, or were not recorded in time. Never includes a change made after the marker.
     public var approximatePaths: [String] = []
+    /// Why each of `approximatePaths` is approximate (see `v5`). Codes this build does not know
+    /// are left out.
+    public var approximateReasons: [String: [ApproximateReason]] = [:]
+    /// Why the checkpoint is approximate when it lists no paths.
+    public var approximateReason: ApproximateReason?
 }
 
 /// A checkpoint the hook could not deliver, recorded later from its spool as a label on the newest
@@ -208,6 +214,9 @@ public struct SnapshotDraft: Sendable, Equatable {
     public var approximate: Bool
     /// See `Snapshot.approximatePaths`.
     public var approximatePaths: [String]
+    /// See `Snapshot.approximateReasons` and `Snapshot.approximateReason`.
+    public var approximateReasons: [String: [ApproximateReason]] = [:]
+    public var approximateReason: ApproximateReason?
     public init(uuid: String = UUID().uuidString, folderID: FolderID?, trigger: SnapshotTrigger,
                 label: String? = nil, sessionID: String? = nil, agent: String? = nil, entries: [EntryDraft],
                 lastEventID: UInt64? = nil, finishesRestore: String? = nil, approximate: Bool = false,
@@ -319,6 +328,11 @@ extension Snapshot: FetchableRecord {
         if let json: String = row["approximate_paths"] {
             approximatePaths = try JSONDecoder().decode([String].self, from: Data(json.utf8))
         }
+        if let json: String = row["approximate_reasons"] {
+            let codes = try JSONDecoder().decode([String: [String]].self, from: Data(json.utf8))
+            approximateReasons = codes.mapValues { $0.compactMap(ApproximateReason.init(rawValue:)) }
+        }
+        approximateReason = (row["approximate_reason"] as String?).flatMap(ApproximateReason.init(rawValue:))
     }
 }
 
