@@ -27,6 +27,7 @@ public enum CLI {
         ("restore", "put paths back as they were at a time or snapshot"),
         ("checkpoint", "record the folder's current state now"),
         ("sessions", "list agent sessions and what each changed"),
+        ("hooks", "install or remove the Claude Code hook"),
         ("doctor", "check the installation"),
         ("help", "show help for a command"),
         ("version", "show the version"),
@@ -69,6 +70,7 @@ struct Session {
         case "restore": return try await restore(rest)
         case "checkpoint": return try await checkpoint(rest)
         case "sessions": return try await sessions(rest)
+        case "hooks": return try hooks(rest)
         case "doctor": return try await doctor(rest)
         default: throw .usage("unknown command \(command); run `agentundo help`")
         }
@@ -316,6 +318,101 @@ struct Session {
             throw unexpected(response)
         }
         return .success
+    }
+
+    // MARK: hooks
+
+    private func hooks(_ arguments: [String]) throws(CLIError) -> ExitCode {
+        guard let parsed = try parse("hooks", arguments) else { return .success }
+        let usage = "usage: agentundo hooks install claude-code | agentundo hooks uninstall claude-code"
+        guard parsed.positionals.count == 2, ["install", "uninstall"].contains(parsed.positionals[0]) else {
+            throw .usage(usage)
+        }
+        guard parsed.positionals[1] == "claude-code" else {
+            throw .usage("no hook for \(parsed.positionals[1]); only claude-code. " + usage)
+        }
+        guard let data = context.spoolDirectory else {
+            throw CLIError(exit: .failure, code: "no_data_folder", message: "AgentUndo's data folder is not known")
+        }
+        let path = ClaudeSettingsFile.location(home: context.home, environment: context.environment,
+                                               currentDirectory: context.currentDirectory)
+        let file = ClaudeSettingsFile(path: path, backupDirectory: data.appendingPathComponent("claude-settings-backups").path)
+        let installing = parsed.positionals[0] == "install"
+        var executable: String?
+        if installing {
+            executable = try installedExecutable()
+        }
+        let outcome: ClaudeSettingsFile.Outcome
+        do {
+            outcome = try file.update { (root) throws(ClaudeHookSettings.Problem) in
+                if let executable {
+                    return try ClaudeHookSettings.install(root, command: ClaudeHookSettings.command(for: executable))
+                }
+                return try ClaudeHookSettings.uninstall(root)
+            }
+        } catch {
+            switch error {
+            case .invalidJSON, .unexpected, .tooLarge, .notAFile:
+                throw CLIError(exit: .refused, code: "settings_not_understood", message: error.description)
+            default:
+                throw CLIError(exit: .failure, code: "settings_not_written", message: error.description)
+            }
+        }
+        struct Result: Encodable {
+            var settings: String
+            var changed: Bool
+            var events: [String: ClaudeHookSettings.Change]
+            var backup: String?
+            var warnings: [String]
+        }
+        var warnings: [String] = []
+        if installing && outcome.hooksDisabled {
+            warnings.append("disableAllHooks is true in \(shown(path)): Claude Code runs no hooks until it is removed")
+        }
+        let result = Result(settings: path, changed: outcome.changed, events: outcome.changes, backup: outcome.backup,
+                            warnings: warnings)
+        emit(result) {
+            var lines: [String] = []
+            let place = shown(path) + (outcome.written == path ? "" : " (the file it links to, \(shown(outcome.written)))")
+            if installing {
+                let events = ClaudeHookSettings.events.map { event in event.matcher.map { "\(event.name) (\($0))" } ?? event.name }
+                if !outcome.changed {
+                    lines.append("The Claude Code hook is already installed in \(place); nothing changed.")
+                } else if outcome.changes.values.contains(.updated) {
+                    let old = Set(outcome.previousExecutables).subtracting([executable ?? ""]).sorted().map(shown)
+                    lines.append("Updated the Claude Code hook in \(place)"
+                                 + (old.isEmpty ? "." : ": it ran \(old.joined(separator: ", ")), now \(shown(executable ?? "")).")
+                                 + " Hooks: " + events.joined(separator: ", ") + ".")
+                } else {
+                    lines.append("Installed the Claude Code hook in \(place): " + events.joined(separator: ", ") + ".")
+                }
+                if outcome.changed { lines.append("Claude Code sessions already running use it once they are restarted.") }
+            } else {
+                lines.append(outcome.changed ? "Removed the Claude Code hook from \(place)."
+                                             : "The Claude Code hook is not installed in \(place); nothing changed.")
+            }
+            if let backup = outcome.backup { lines.append("The previous file is backed up at \(shown(backup)).") }
+            lines += warnings.map { "warning: " + $0 }
+            return lines.joined(separator: "\n")
+        }
+        return .success
+    }
+
+    /// This agentundo, which the hook must run: the one inside AgentUndo.app (`Contents/Helpers`),
+    /// with symlinks resolved, so the hook keeps working however the command was reached.
+    private func installedExecutable() throws(CLIError) -> String {
+        guard let resolved = realpath(context.executablePath, nil) else {
+            throw CLIError(exit: .failure, code: "executable_unknown", message: "cannot find this agentundo's own path")
+        }
+        defer { free(resolved) }
+        let path = String(cString: resolved)
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count >= 4, parts[parts.count - 1] == "agentundo", parts[parts.count - 2] == "Helpers",
+              parts[parts.count - 3] == "Contents", parts[parts.count - 4].hasSuffix(".app") else {
+            throw CLIError(exit: .refused, code: "not_in_app",
+                           message: "this agentundo (\(shown(path))) is not the one inside AgentUndo.app; run AgentUndo.app/Contents/Helpers/agentundo hooks install claude-code")
+        }
+        return path
     }
 
     private func sessions(_ arguments: [String]) async throws(CLIError) -> ExitCode {

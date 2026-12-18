@@ -71,6 +71,18 @@ enum Help {
 
             \(times)
             """,
+        "hooks": """
+            Usage: agentundo hooks install claude-code
+                   agentundo hooks uninstall claude-code
+
+            install adds AgentUndo's hook to Claude Code's settings ($CLAUDE_CONFIG_DIR/settings.json,
+            else ~/.claude/settings.json; a symlink is followed): before every Bash, Edit, Write and
+            NotebookEdit call, at the start of a session and at the end of each turn, it records a
+            checkpoint. Run it again after moving AgentUndo.app: it updates the path in place.
+            uninstall removes only AgentUndo's entries. Other hooks and settings are never changed,
+            removed or reordered; the file is backed up first (the last five, in AgentUndo's data
+            folder). A file that is not valid JSON is refused and left as it is.
+            """,
         "sessions": """
             Usage: agentundo sessions [--limit <n>]
 

@@ -65,7 +65,7 @@ let executablePath: String = {
     return cString(buffer)
 }()
 
-let context = CLIContext(
+var context = CLIContext(
     out: { FileHandle.standardOutput.write(Data(($0 + "\n").utf8)) },
     err: { FileHandle.standardError.write(Data($0.utf8)) },
     readLine: readInputLine,
@@ -76,6 +76,7 @@ let context = CLIContext(
     executablePath: executablePath, path: environment["PATH"] ?? "",
     setInterruptNote: { note in interruptNote.withLock { $0 = note } },
     spoolDirectory: MissedCheckpointSpool.defaultDirectory())
+context.environment = environment
 
 guard let service = RuntimeInfo.string(AgentInfoKey.machServiceName) else {
     FileHandle.standardError.write(Data("agentundo: this copy has no agent service name in its Info.plist; run the agentundo inside AgentUndo.app\n".utf8))

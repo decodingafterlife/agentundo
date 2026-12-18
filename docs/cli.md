@@ -16,6 +16,7 @@ itself. `agentundo help` and `agentundo <command> -h` print the same reference a
 | `restore <path>... --at <target> [--dry-run] [--unlock] [--yes]` | Puts the paths back as they were. |
 | `checkpoint <folder\|path> [--label TEXT]` | Records the folder's state now, including changes made just before, and prints the checkpoint id. |
 | `sessions [--limit N]` | Agent sessions (Claude Code), newest first (20 by default): when each ran, its hook events (missed ones too), its checkpoints and folders, and how many paths changed in those folders between its first and last hook event, by anything (the history cannot tell who made a change). |
+| `hooks install\|uninstall claude-code` | Adds AgentUndo's hook to Claude Code's settings (`$CLAUDE_CONFIG_DIR/settings.json`, else `~/.claude/settings.json`), or removes it. Other hooks and settings are never changed or reordered; the file is backed up first (the last five, in AgentUndo's data folder); a file that is not valid JSON is refused. Run install again after moving the app: it updates the path. |
 | `doctor` | Checks the agent, each folder, the free space, and which `agentundo` the shell runs. |
 | `help [command]`, `version` | Help and versions (this tool's and the agent's). |
 

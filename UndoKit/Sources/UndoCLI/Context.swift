@@ -26,6 +26,8 @@ public struct CLIContext: Sendable {
     /// The missed-checkpoint spool's folder, where the hook keeps its circuit breaker: `doctor`
     /// reads it itself, since an agent that is not answering cannot report it.
     public var spoolDirectory: URL?
+    /// The environment (`CLAUDE_CONFIG_DIR` moves Claude Code's settings).
+    public var environment: [String: String] = [:]
 
     public init(out: @escaping @Sendable (String) -> Void, err: @escaping @Sendable (String) -> Void,
                 readLine: @escaping @Sendable () async -> String?, isInteractive: Bool, stderrIsTerminal: Bool,
