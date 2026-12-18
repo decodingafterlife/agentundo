@@ -264,7 +264,9 @@ public actor SnapshotStore {
             } onCancel: {
                 job.cancel.set()
             }
-            if let wider = try widening.next(after: outcome, scope: scope, caseSensitive: folder.caseSensitive) {
+            let removed = try Self.removedRootFolders(outcome, roots: roots, current: current, caseSensitive: folder.caseSensitive)
+            if let wider = try widening.next(after: outcome, removedRoots: removed, scope: scope,
+                                             caseSensitive: folder.caseSensitive) {
                 try await discard(pending)
                 return try await copyAndRecord(
                     folder, scope: wider.scope, rules: rules, trigger: trigger, label: label, sessionID: sessionID,
@@ -315,20 +317,27 @@ public actor SnapshotStore {
     /// then, if paths of a vanished folder are still deleted without a new name (moved elsewhere in
     /// the folder, or deleted), the whole folder. A folder vanishing again during the wider capture
     /// widens it again; the whole folder is the end of it.
+    ///
+    /// A requested path that is itself a folder gone without a new name counts the same (first its
+    /// parent, then the whole folder): over 5,000 events collapse to their top-level folders, so
+    /// the nightly mass rename captured `lib` after `lib` became `src` and recorded 10,000 files as
+    /// deleted, then created.
     struct Widening: Sendable {
         var vanished: Set<String> = []
         var steps = 0
 
-        func next(after outcome: CopyOutcome, scope: CaptureScope, caseSensitive: Bool) throws
-            -> (scope: CaptureScope, widening: Widening)?
+        func next(after outcome: CopyOutcome, removedRoots: [VanishedFolder] = [], scope: CaptureScope,
+                  caseSensitive: Bool) throws -> (scope: CaptureScope, widening: Widening)?
         {
             guard case .paths(let roots) = scope else { return nil }
             var widening = self
             widening.steps += 1
-            if !outcome.vanished.isEmpty {
-                widening.vanished.formUnion(outcome.vanished.map(\.key))
+            // A root already widened past (its parent was in scope) is not new.
+            let gone = outcome.vanished + removedRoots.filter { !vanished.contains($0.key) }
+            if !gone.isEmpty {
+                widening.vanished.formUnion(gone.map(\.key))
                 guard widening.steps < 3 else { return (.everything, widening) }
-                let existing = outcome.vanished.map(\.existing)
+                let existing = gone.map(\.existing)
                 if existing.contains("") { return (.everything, widening) }
                 let wider = try SnapshotStore.outermost(roots + existing, caseSensitive: caseSensitive)
                 return (.paths(wider), widening)
@@ -341,6 +350,22 @@ public actor SnapshotStore {
             }
             return unpaired ? (.everything, widening) : nil
         }
+    }
+
+    /// Requested paths that were folders in the history and are now recorded as deleted without a
+    /// new name: renamed or moved, perhaps, to a place outside the capture. `existing` is the parent.
+    static func removedRootFolders(_ outcome: CopyOutcome, roots: [String]?, current: [String: Entry],
+                                   caseSensitive: Bool) throws -> [VanishedFolder] {
+        guard let roots else { return [] }
+        let rootKeys = try Dictionary(roots.map { (try PathKey.key(for: $0, caseSensitive: caseSensitive), $0) }) { a, _ in a }
+        var found: [VanishedFolder] = []
+        for draft in outcome.entries where draft.kind == .deleted && draft.movedTo == nil {
+            let key = try PathKey.key(for: draft.relativePath, caseSensitive: caseSensitive)
+            guard let root = rootKeys[key], current[key]?.kind == .dir else { continue }
+            let parent = root.lastIndex(of: "/").map { String(root[..<$0]) } ?? ""
+            found.append(VanishedFolder(key: key, existing: parent))
+        }
+        return found
     }
 
     /// Removes an unrecorded snapshot's directories and its pending row. A recorded snapshot is never

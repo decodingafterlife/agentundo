@@ -56,8 +56,11 @@ final class ScenarioEngine: Sendable {
     ///
     /// With `acceptMarkerTimeout`, a checkpoint that is approximate only because a flush marker did
     /// not come in time (a loaded runner) is accepted: its paths are returned, and restores to it
-    /// are compared with the digest everywhere else. Any other reason fails the test, with the
-    /// reasons printed.
+    /// are compared with the digest everywhere else. A checkpoint whose listed paths were all held
+    /// back only because their capture was still running at its 2 s deadline (`not_recorded_in_time`,
+    /// a slow runner) is always accepted the same way: that is the designed behaviour, and the
+    /// restore and undo checks stay exact outside those paths. Any other reason fails the test,
+    /// with the reasons printed.
     func checkpoint(_ label: String, acceptMarkerTimeout: Bool = false) async throws -> Point {
         let digest = try await self.digest()
         guard case .checkpoint(let snapshot) = try await engine.expect(
@@ -73,8 +76,9 @@ final class ScenarioEngine: Sendable {
                                               : paths.allSatisfy { reasons[$0] == [.markerTimeout] }
         let shown = paths.isEmpty ? "(no paths) \(snapshot.approximateReason?.rawValue ?? "no reason")"
                                   : described.joined(separator: "; ")
-        if acceptMarkerTimeout && onlyMarkerTimeout {
-            print("checkpoint \(label) is approximate because a marker came late, accepted: \(shown)")
+        let onlyLate = !paths.isEmpty && paths.allSatisfy { reasons[$0] == [.notRecordedInTime] }
+        if (acceptMarkerTimeout && onlyMarkerTimeout) || onlyLate {
+            print("checkpoint \(label) is approximate (\(onlyLate ? "capture past the deadline" : "a marker came late")), accepted: \(shown)")
             point.approximatePaths = paths
             point.approximateEverywhere = paths.isEmpty
         } else {

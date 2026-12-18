@@ -92,6 +92,8 @@
   commit, restore change or deletion in a baseline, capture, restore or cleanup (or at a random
   time), and every restart is audited: nothing half-made, every snapshot exactly the folder when it
   was taken, every copy present, nothing lost by a restore. Seeded steps on push, every step nightly.
+- A capture of a folder that was itself renamed (as when over 5,000 changes collapse to their
+  top-level folder) records the rename instead of deleting and recreating every file under it.
 - Checkpoint labels made from commands mask likely secrets (secret-named variables and flags,
   Authorization and Bearer values, URL passwords, known token formats, long key-like strings).
 - An approximate checkpoint keeps why it is approximate (a marker that came late, lost events, a

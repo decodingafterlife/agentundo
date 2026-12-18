@@ -588,6 +588,30 @@ struct SnapshotStoreTests {
         }
     }
 
+    /// The same at nightly size: over 5,000 paths collapse to their top-level folder, so the capture
+    /// is of `lib` itself, the folder that was renamed; nothing above it vanished.
+    @Test("a capture of a folder that was itself renamed records its files as renamed, not deleted, and its new name with them",
+          .safety("M12"))
+    func capturedFolderItselfRenamed() async throws {
+        let files = Dictionary(uniqueKeysWithValues: (0..<40).map { ("lib/d\($0 % 4)/m\($0).ts", "m\($0)") })
+        try await StoreFixture.with(files: files.merging(["top.txt": "t"]) { a, _ in a }) { fixture in
+            let (folder, _) = try await fixture.store.watch(fixture.watched)
+            #expect(rename(fixture.path("lib"), fixture.path("src")) == 0)
+            let result = try await fixture.store.capture(folder: folder.id, paths: ["lib"])
+            #expect(result.renames == files.count + 5, "\(result.renames) renames")  // files, d0-d3, lib
+            for path in files.keys {
+                let renamed = "src" + path.dropFirst(3)
+                #expect(try await fixture.journal.history(of: renamed).last?.movedFrom == path, "\(renamed)")
+            }
+            #expect(try await fixture.journal.history(of: "src").last?.movedFrom == "lib")
+            #expect(try await fixture.journal.history(of: "top.txt").count == 1)
+            // The next capture, of the new name, finds nothing left to record.
+            #expect(try await fixture.store.capture(folder: folder.id, paths: ["src"]).snapshot == nil)
+            try await expectHistoryMatchesDisk(journal: fixture.journal, folder: folder.id, watched: fixture.watched,
+                                               layout: fixture.layout)
+        }
+    }
+
     @Test("a folder moved deep into another part of the tree under a capture: widening reaches the watched folder and still pairs the renames",
           .safety("M12"))
     func folderMovedDeepUnderACapture() async throws {
