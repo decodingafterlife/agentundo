@@ -116,7 +116,7 @@ struct AgentXPCTests {
         return clock.now - start
     }
 
-    @Test("a silent agent times out within the deadline")
+    @Test("a silent agent times out within the deadline", .exclusiveTestWork)
     func silentAgentTimesOut() async {
         let server = TestListener(exporting: SilentService())
         let client = AgentClient(endpoint: server.listener.endpoint)

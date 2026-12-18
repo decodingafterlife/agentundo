@@ -157,17 +157,29 @@ public struct HookRequest: Codable, Sendable, Equatable {
     /// the label shows far less, and the rest is never shown.
     static let redactedLength = 8_192
 
+    /// Most of a command looked at to make its label (in characters): the work stays bounded
+    /// whatever its size (the hook reads up to 64 MB), so a huge one-line command cannot use up the
+    /// hook's budget. A first line that goes past it is cut like any line past `redactedLength`.
+    static let labelWindow = 65_536
+
     /// The command's first non-empty line with likely secrets masked (`LabelRedaction`), its runs
     /// of whitespace made single spaces, cut at a character boundary with "…" if longer than
     /// `commandLabelLength` characters or if more lines follow. Masking comes before the cut, so a
-    /// secret is never cut short and shown in part.
+    /// secret is never cut short and shown in part. Only the first `labelWindow` characters are read.
     static func shortened(_ command: String) -> String {
-        var lines = command.split(whereSeparator: \.isNewline).lazy.filter { !$0.allSatisfy(\.isWhitespace) }.makeIterator()
-        guard let line = lines.next() else { return "(empty command)" }
-        let more = lines.next() != nil
-        let head = String(line.prefix(redactedLength))
-        let first = LabelRedaction.redact(head).split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        if first.count > commandLabelLength || head.count < line.count {
+        let window = command.prefix(labelWindow)
+        let truncated = window.endIndex < command.endIndex
+        let lines = window.split(whereSeparator: \.isNewline)
+        guard let index = lines.firstIndex(where: { !$0.allSatisfy(\.isWhitespace) }) else {
+            return truncated ? "…" : "(empty command)"
+        }
+        let line = lines[index]
+        // The line ends inside the window when a newline follows it there, or the window is all.
+        let complete = line.endIndex < window.endIndex || !truncated
+        let more = lines[(index + 1)...].contains { !$0.allSatisfy(\.isWhitespace) } || (truncated && complete)
+        let head = line.prefix(redactedLength)
+        let first = LabelRedaction.redact(String(head)).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if first.count > commandLabelLength || head.endIndex < line.endIndex || !complete {
             return String(first.prefix(commandLabelLength)) + "…"
         }
         return more ? first + " …" : first

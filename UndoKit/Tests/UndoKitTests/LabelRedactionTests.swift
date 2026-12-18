@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import UndoIPC
+import UndoTestSupport
 
 /// Token-shaped strings are put together at run time so the source holds nothing a secret scanner
 /// would take for a real credential.
@@ -88,11 +89,23 @@ struct LabelRedactionTests {
         #expect(request.command == "export API_KEY=abc")
     }
 
-    @Test("a long single-line command is masked within the hook's budget")
-    func fast() {
-        let command = String(repeating: "echo hello world && ", count: 2_000_000 / 20) + "TOKEN=x"
-        let start = ContinuousClock.now
-        _ = label(command)
-        #expect(ContinuousClock.now - start < .milliseconds(100), "\(ContinuousClock.now - start)")
+    /// The hook reads up to 64 MB: a label's cost must not grow with the command (CI measured 1 s
+    /// for a 2 MB line when the whole command was split and counted).
+    @Test("a label takes the same small time for a 64 MB one-line command as for a short one",
+          .exclusiveTestWork)
+    func fast() async throws {
+        for size in [2_000_000, 64_000_000] {
+            let command = String(repeating: "echo hello world && ", count: size / 20) + "TOKEN=x"
+            let start = ContinuousClock.now
+            let shown = label(command)
+            let elapsed = ContinuousClock.now - start
+            #expect(elapsed < .milliseconds(100), "\(size) bytes: \(elapsed)")
+            #expect(shown.hasPrefix("before: echo hello world && echo") && shown.hasSuffix("…"), "\(shown)")
+        }
+        // A newline past the window: the line is cut there; content before it in the window is the label.
+        let blankStart = String(repeating: "\n", count: 100) + "ls -la\n" + String(repeating: "y", count: 200_000)
+        #expect(label(blankStart) == "before: ls -la …")
+        #expect(label(String(repeating: " ", count: 100_000) + "\nls") == "before: …")
+        #expect(label("  \n\t\n") == "before: (empty command)")
     }
 }
