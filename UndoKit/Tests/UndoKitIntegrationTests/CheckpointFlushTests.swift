@@ -112,14 +112,13 @@ struct CheckpointFlushTests {
         _ = try await engine.expect(.checkpoint(path: watched, label: "settle", sessionID: nil, agent: "cli"))
         source.withholdFlushes = true
         // An event that comes while the marker is awaited: it cannot be told to be before or after it.
-        let late = Task {
-            try await Task.sleep(for: .milliseconds(30))
-            try Data("late".utf8).write(to: URL(fileURLWithPath: watched + "/late.txt"))
+        // Made the moment the marker is (a sleep raced the 100 ms wait on a loaded CI runner).
+        source.onNextWithheldFlush {
+            FileManager.default.createFile(atPath: watched + "/late.txt", contents: Data("late".utf8))
             source.send([.itemCreated, .itemIsFile], folder: watched, ["late.txt"])
         }
 
         var start = ContinuousClock.now
-        defer { late.cancel() }
         guard case .checkpoint(let hook) = try await engine.expect(
             .checkpoint(path: watched, label: "before: rm -rf dist", sessionID: "s1", agent: "claude-code"))
         else { Issue.record("no checkpoint"); return }

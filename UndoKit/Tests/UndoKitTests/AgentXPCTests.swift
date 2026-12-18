@@ -49,7 +49,7 @@ private final class SilentService: NSObject, AgentXPCProtocol {
     func ping(withReply reply: @escaping @Sendable (String) -> Void)
 }
 
-@Suite("Agent XPC", .timeLimit(.minutes(5)))
+@Suite("Agent XPC", .exclusiveTestWork, .timeLimit(.minutes(5)))
 struct AgentXPCTests {
     @Test("ping round-trips through the agent service")
     func pingRoundTrip() async throws {
@@ -116,7 +116,7 @@ struct AgentXPCTests {
         return clock.now - start
     }
 
-    @Test("a silent agent times out within the deadline", .exclusiveTestWork)
+    @Test("a silent agent times out within the deadline")
     func silentAgentTimesOut() async {
         let server = TestListener(exporting: SilentService())
         let client = AgentClient(endpoint: server.listener.endpoint)

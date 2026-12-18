@@ -27,6 +27,7 @@ public final class ScriptedEventSource: FileEventSource {
         var history: [FileEvent] = []
         /// Flushes accepted but never completed, as when a marker's event is slow to arrive.
         var withholdFlushes = false
+        var onNextWithheldFlush: (@Sendable () -> Void)?
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -52,6 +53,12 @@ public final class ScriptedEventSource: FileEventSource {
     }
 
     /// The subscriptions made so far: folder path and the event ID each started after.
+    /// Runs once, when the next flush is withheld, right after its marker file was made: a change
+    /// made there is after the marker and comes while the marker is awaited, with no sleep to race.
+    public func onNextWithheldFlush(_ action: @escaping @Sendable () -> Void) {
+        state.withLock { $0.onNextWithheldFlush = action }
+    }
+
     public var subscriptions: [(path: String, since: UInt64)] {
         state.withLock { $0.subscriptions }
     }
@@ -127,7 +134,13 @@ public final class ScriptedEventSource: FileEventSource {
             unlink(marker)
             guard read == 0 else { return nil }
             let created = FileTime(info.st_ctimespec)
-            if withhold { return created }
+            if withhold {
+                state.withLock { state in
+                    defer { state.onNextWithheldFlush = nil }
+                    return state.onNextWithheldFlush
+                }?()
+                return created
+            }
             if case .enqueued = subscriber.continuation.yield(.flushed(token: token, eventID: eventID)) { return created }
             return nil
         }, cancel: remove)

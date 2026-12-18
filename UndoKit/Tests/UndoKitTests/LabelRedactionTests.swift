@@ -95,17 +95,24 @@ struct LabelRedactionTests {
           .exclusiveTestWork)
     func fast() async throws {
         for size in [2_000_000, 64_000_000] {
-            let command = String(repeating: "echo hello world && ", count: size / 20) + "TOKEN=x"
-            let start = ContinuousClock.now
-            let shown = label(command)
-            let elapsed = ContinuousClock.now - start
+            // Built off the concurrency pool: 64 MB takes seconds on a CI runner, and a pool thread
+            // held that long made XPC replies in other tests miss their deadlines.
+            let (shown, elapsed) = try await offPool {
+                let command = String(repeating: "echo hello world && ", count: size / 20) + "TOKEN=x"
+                let start = ContinuousClock.now
+                let shown = label(command)
+                return (shown, ContinuousClock.now - start)
+            }
             #expect(elapsed < .milliseconds(100), "\(size) bytes: \(elapsed)")
             #expect(shown.hasPrefix("before: echo hello world && echo") && shown.hasSuffix("…"), "\(shown)")
         }
         // A newline past the window: the line is cut there; content before it in the window is the label.
-        let blankStart = String(repeating: "\n", count: 100) + "ls -la\n" + String(repeating: "y", count: 200_000)
-        #expect(label(blankStart) == "before: ls -la …")
-        #expect(label(String(repeating: " ", count: 100_000) + "\nls") == "before: …")
+        let (blankStart, spaces) = try await offPool {
+            (label(String(repeating: "\n", count: 100) + "ls -la\n" + String(repeating: "y", count: 200_000)),
+             label(String(repeating: " ", count: 100_000) + "\nls"))
+        }
+        #expect(blankStart == "before: ls -la …")
+        #expect(spaces == "before: …")
         #expect(label("  \n\t\n") == "before: (empty command)")
     }
 }

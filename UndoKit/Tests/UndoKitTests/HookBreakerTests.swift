@@ -12,7 +12,7 @@ private func temporaryDirectory() throws -> URL {
     return url
 }
 
-@Suite("Hook circuit breaker", .timeLimit(.minutes(5)))
+@Suite("Hook circuit breaker", .exclusiveTestWork, .timeLimit(.minutes(5)))
 struct HookBreakerTests {
     private static let t0 = Date(timeIntervalSince1970: 1_800_000_000)
 
