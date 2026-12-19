@@ -19,11 +19,6 @@ private func milliseconds(_ duration: Duration) -> Double {
     Double(duration.components.seconds) * 1000 + Double(duration.components.attoseconds) / 1e15
 }
 
-private func percentile(_ values: [Double], _ p: Double) -> Double {
-    let sorted = values.sorted()
-    return sorted[min(sorted.count - 1, Int((Double(sorted.count) * p).rounded(.up)) - 1)]
-}
-
 /// About 100,000 entries: 10,000 paths (one folder of 1,000 files, the rest three levels deep),
 /// a baseline and 999 later snapshots of 90 changes each, one hour apart (about 42 days), spread
 /// over 50 agent sessions. The database sits in a temporary directory on the startup disk, like the
@@ -71,15 +66,34 @@ struct HistoryScaleTests {
 
     @Test("restore and cleanup queries use their indexes and stay fast with 100k entries")
     func queriesStayFast() async throws {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("agentundo-history-scale-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        // Seeding floods the disk and the rest measures time: neither may overlap other heavy tests.
-        try await ExclusiveTestWork.run { try await measureQueries(in: directory) }
+        // The query plans below are the real guarantee and stay strict everywhere. The CPU limits are
+        // strict on a developer Mac and 5x looser on CI (GitHub Actions sets CI=true).
+        let limits: [String: TimingBudget.Limit] = [
+            Self.lookup: .init(cpu: .milliseconds(5) * timingSlack, statistic: .p95),
+            Self.lookupAtTime: .init(cpu: .milliseconds(5) * timingSlack, statistic: .p95),
+            Self.folderTree: .init(cpu: .milliseconds(50) * timingSlack),
+            Self.session: .init(cpu: .milliseconds(50) * timingSlack),
+            Self.prune: .init(cpu: .seconds(2) * timingSlack),
+            Self.startupCheck: .init(cpu: .seconds(1) * timingSlack),
+        ]
+        try await TimingBudget.check(limits) { meter in
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("agentundo-history-scale-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            // Seeding floods the disk and the rest measures time: neither may overlap other heavy tests.
+            try await ExclusiveTestWork.run { try await measureQueries(in: directory, meter: meter) }
+        }
     }
 
-    private func measureQueries(in directory: URL) async throws {
+    private static let lookup = "path lookup (100k entries)"
+    private static let lookupAtTime = "time to snapshot (100k entries)"
+    private static let folderTree = "1,000-file folder at a snapshot"
+    private static let session = "a session's changes"
+    private static let prune = "prune"
+    private static let startupCheck = "startup check"
+
+    private func measureQueries(in directory: URL, meter: TimingMeter) async throws {
         let continuous = ContinuousClock()
         var seeded: (Journal, TestWallClock, Folder, [Snapshot])?
         let seeding = milliseconds(try await continuous.measure { seeded = try await Self.seed(in: directory) })
@@ -110,31 +124,23 @@ struct HistoryScaleTests {
         }
 
         var random = SplitMix64(state: 7)
-        var lookups: [Double] = []
-        var lookupsAtTime: [Double] = []
         for _ in 0..<200 {
             let path = Self.paths[Int.random(in: 0..<Self.paths.count, using: &random)]
             let snapshot = snapshots[Int.random(in: 0..<snapshots.count, using: &random)]
-            lookupsAtTime.append(milliseconds(try await continuous.measure {
-                _ = try await journal.snapshot(at: snapshot.createdAt.addingTimeInterval(1800), folder: folder.id)
-            }))
-            lookups.append(milliseconds(try await continuous.measure {
-                _ = try await journal.entry(path, folder: folder.id, at: snapshot.id)
-            }))
+            _ = try await meter.measure(Self.lookupAtTime) {
+                try await journal.snapshot(at: snapshot.createdAt.addingTimeInterval(1800), folder: folder.id)
+            }
+            _ = try await meter.measure(Self.lookup) { try await journal.entry(path, folder: folder.id, at: snapshot.id) }
         }
-        var trees: [Double] = []
         var treeSizes: [Int] = []
         for index in [100, 400, 700, 999] {
-            trees.append(milliseconds(try await continuous.measure {
-                treeSizes.append(try await journal.tree(folder: folder.id, at: snapshots[index].id, under: "big").count)
-            }))
+            treeSizes.append(try await meter.measure(Self.folderTree) {
+                try await journal.tree(folder: folder.id, at: snapshots[index].id, under: "big").count
+            })
         }
-        var sessions: [Double] = []
         var sessionSizes: [Int] = []
         for session in ["run-0", "run-17", "run-49"] {
-            sessions.append(milliseconds(try await continuous.measure {
-                sessionSizes.append(try await journal.changes(inSession: session).count)
-            }))
+            sessionSizes.append(try await meter.measure(Self.session) { try await journal.changes(inSession: session).count })
         }
         #expect(treeSizes.allSatisfy { $0 > 800 && $0 <= 1000 })
         #expect(sessionSizes.allSatisfy { $0 >= 19 * Self.changesPerSnapshot })
@@ -159,37 +165,20 @@ struct HistoryScaleTests {
                 at: store.appendingPathComponent(folder.uuid).appendingPathComponent(snapshot.uuid),
                 withIntermediateDirectories: true)
         }
-        var storeReport: StoreReport?
-        let startupCheck = milliseconds(try await continuous.measure {
-            storeReport = try await journal.checkStore(StoreLayout(root: store))
-        })
+        let storeReport = try await meter.measure(Self.startupCheck) { try await journal.checkStore(StoreLayout(root: store)) }
         #expect(storeReport == StoreReport())
 
-        var result: PruneResult?
-        let prune = milliseconds(try await continuous.measure { result = try await journal.prune(tier: .pro) })
+        let result: PruneResult? = try await meter.measure(Self.prune) { try await journal.prune(tier: .pro) }
         var after: [EntryID?] = []
         for (path, snapshot) in samples { after.append(try await journal.entry(path, folder: folder.id, at: snapshot)?.id) }
         #expect(after == before)
         #expect(try await journal.tree(folder: folder.id, at: snapshots.last!.id).map(\.id) == latestBefore)
         #expect((result?.removedEntries ?? 0) > 20_000)
 
-        let report = """
-            history at scale: \(entryCount) entries seeded in \(Int(seeding)) ms; p95 path lookup \(percentile(lookups, 0.95)) ms, \
-            p95 time-to-snapshot \(percentile(lookupsAtTime, 0.95)) ms, 1,000-file folder \(trees.max()!) ms, \
-            session \(sessions.max()!) ms (\(sessionSizes.max()!) entries), prune \(prune) ms \
-            (\(result?.removedEntries ?? 0) entries, \(result?.deletableStoredPaths.count ?? 0) copies), \
-            startup check \(startupCheck) ms (\(snapshots.count) snapshot directories)
-            """
-        FileHandle.standardError.write(Data((report + "\n").utf8))
-        // The query plans above are the real guarantee and stay strict everywhere. The time limits
-        // are strict on a developer Mac and 5x looser on CI (GitHub Actions sets CI=true), where
-        // shared runners are slow and uneven.
-        let slack: Double = ProcessInfo.processInfo.environment["CI"] == "true" ? 5 : 1
-        #expect(percentile(lookups, 0.95) < 5 * slack, "\(report)")
-        #expect(percentile(lookupsAtTime, 0.95) < 5 * slack, "\(report)")
-        #expect(trees.max()! < 50 * slack, "\(report)")
-        #expect(sessions.max()! < 50 * slack, "\(report)")
-        #expect(prune < 2000 * slack, "\(report)")
-        #expect(startupCheck < 1000 * slack, "\(report)")
+        print("""
+            history at scale: \(entryCount) entries seeded in \(Int(seeding)) ms; 1,000-file folder \(treeSizes.max()!) entries, \
+            session \(sessionSizes.max()!) entries, prune \(result?.removedEntries ?? 0) entries and \
+            \(result?.deletableStoredPaths.count ?? 0) copies, startup check over \(snapshots.count) snapshot directories
+            """)
     }
 }

@@ -97,6 +97,11 @@
   file that is not valid JSON is refused. Run it again after moving the app to update the path.
 - A capture of a folder that was itself renamed (as when over 5,000 changes collapse to their
   top-level folder) records the rename instead of deleting and recreating every file under it.
+- Speed tests check CPU time (user + system) instead of wall-clock time, which slow CI disks
+  inflate: an attempt over its CPU limit runs once more, and the test fails only if both are over.
+  A generous wall-clock limit still catches hangs, and every attempt prints both times. Tests of a
+  deadline (the hook giving up in time) still measure wall-clock time. The current macOS (macos-26)
+  now runs in the nightly workflow only, unit tests included, so push CI waits for fewer runners.
 - Checkpoint labels made from commands mask likely secrets (secret-named variables and flags,
   Authorization and Bearer values, URL passwords, known token formats, long key-like strings).
 - An approximate checkpoint keeps why it is approximate (a marker that came late, lost events, a

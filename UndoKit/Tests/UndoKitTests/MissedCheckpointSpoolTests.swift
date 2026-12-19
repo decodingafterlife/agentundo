@@ -159,13 +159,14 @@ struct MissedCheckpointSpoolTests {
     }
 
     @Test("append is fast enough for the hook's 50 ms spool budget", .safety("R4"))
-    func appendIsFast() throws {
-        let dir = try TempDir()
-        let clock = ContinuousClock()
-        let elapsed = clock.measure {
-            _ = MissedCheckpointSpool.append(
-                MissedCheckpoint(sessionID: "s", time: time, label: "before: rm -rf dist"), directory: dir.url)
+    func appendIsFast() async throws {
+        try await TimingBudget.check(["spool append": .init(cpu: .milliseconds(50))]) { meter in
+            let dir = try TempDir()
+            let result = try meter.measureOnThread("spool append") {
+                MissedCheckpointSpool.append(
+                    MissedCheckpoint(sessionID: "s", time: time, label: "before: rm -rf dist"), directory: dir.url)
+            }
+            #expect(result == .appended)
         }
-        #expect(elapsed < .milliseconds(50))
     }
 }

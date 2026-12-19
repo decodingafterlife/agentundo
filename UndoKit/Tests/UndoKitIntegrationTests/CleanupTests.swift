@@ -297,18 +297,18 @@ struct CleanupKillTests {
 struct CleanupTimingTests {
     @Test("checking 20,000 copies (existence, kind and size) takes well under a second")
     func copyCheckTiming() async throws {
-        try await StoreFixture.with { fixture in
-            try await offPool {
-                for index in 0..<20_000 { try fixture.write("d\(index % 200)/f\(index).txt", "file \(index)") }
+        try await TimingBudget.check(["copy check, 20,000 copies": .init(cpu: .seconds(1) * timingSlack)]) { meter in
+            try await StoreFixture.with { fixture in
+                try await offPool {
+                    for index in 0..<20_000 { try fixture.write("d\(index % 200)/f\(index).txt", "file \(index)") }
+                }
+                _ = try await fixture.store.watch(fixture.watched)
+                let check = try await meter.measure("copy check, 20,000 copies") {
+                    try await fixture.journal.checkCopies(fixture.layout)
+                }
+                #expect(check.checked >= 20_000)
+                #expect(check.missing.isEmpty && check.damaged.isEmpty)
             }
-            _ = try await fixture.store.watch(fixture.watched)
-            let start = ContinuousClock.now
-            let check = try await fixture.journal.checkCopies(fixture.layout)
-            let elapsed = ContinuousClock.now - start
-            #expect(check.checked >= 20_000)
-            #expect(check.missing.isEmpty && check.damaged.isEmpty)
-            #expect(elapsed < .seconds(1) * timingSlack, "\(elapsed)")
-            print("copy check, 20,000 copies: \(elapsed)")
         }
     }
 }

@@ -11,29 +11,30 @@ struct SnapshotStoreTests {
 
     @Test("a capture of 3,000 paths records deletions once per root, not by sorting the history per path, and only below each root")
     func manyRootsAndNeighbours() async throws {
-        try await StoreFixture.with(files: ["a/x": "x", "a-b": "sibling", "a.txt": "sibling", "keep.txt": "k"]) { fixture in
-            try await offPool {
-                for index in 0..<3_000 { try fixture.write("many/f\(index).txt", "\(index)") }
+        try await TimingBudget.check(["capture of 3,000 paths": .init(cpu: .seconds(5) * timingSlack)]) { meter in
+            try await StoreFixture.with(files: ["a/x": "x", "a-b": "sibling", "a.txt": "sibling", "keep.txt": "k"]) { fixture in
+                try await offPool {
+                    for index in 0..<3_000 { try fixture.write("many/f\(index).txt", "\(index)") }
+                }
+                let (folder, _) = try await fixture.store.watch(fixture.watched)
+                try await offPool {
+                    for index in 0..<3_000 where index % 3 == 0 { try remove(fixture.path("many/f\(index).txt")) }
+                    try remove(fixture.path("a/x"))
+                    guard rmdir(fixture.path("a")) == 0 else { throw POSIXError(.EIO) }
+                }
+                // As the watcher sends a batch: every path named, plus "a", whose neighbours "a-b" and
+                // "a.txt" sort between "a" and "a/x" by bytes and must not be taken for its contents.
+                let paths = (0..<3_000).map { "many/f\($0).txt" } + ["a"]
+                let result = try await meter.measure("capture of 3,000 paths") {
+                    try await fixture.store.capture(folder: folder.id, paths: paths)
+                }
+                #expect(result.deletionsRecorded == 1_000 + 2)
+                let tree = try await fixture.tree(folder.id, at: try #require(result.snapshot))
+                #expect(tree["a"] == nil && tree["a/x"] == nil)
+                #expect(tree["a-b"]?.kind == .file && tree["a.txt"]?.kind == .file && tree["keep.txt"]?.kind == .file)
+                #expect(tree["many/f0.txt"] == nil && tree["many/f1.txt"]?.kind == .file)
+                try await fixture.expectHistoryMatchesDisk(folder.id)
             }
-            let (folder, _) = try await fixture.store.watch(fixture.watched)
-            try await offPool {
-                for index in 0..<3_000 where index % 3 == 0 { try remove(fixture.path("many/f\(index).txt")) }
-                try remove(fixture.path("a/x"))
-                guard rmdir(fixture.path("a")) == 0 else { throw POSIXError(.EIO) }
-            }
-            // As the watcher sends a batch: every path named, plus "a", whose neighbours "a-b" and
-            // "a.txt" sort between "a" and "a/x" by bytes and must not be taken for its contents.
-            let paths = (0..<3_000).map { "many/f\($0).txt" } + ["a"]
-            let start = ContinuousClock.now
-            let result = try await fixture.store.capture(folder: folder.id, paths: paths)
-            let elapsed = ContinuousClock.now - start
-            #expect(elapsed < .seconds(5) * timingSlack, "\(elapsed)")
-            #expect(result.deletionsRecorded == 1_000 + 2)
-            let tree = try await fixture.tree(folder.id, at: try #require(result.snapshot))
-            #expect(tree["a"] == nil && tree["a/x"] == nil)
-            #expect(tree["a-b"]?.kind == .file && tree["a.txt"]?.kind == .file && tree["keep.txt"]?.kind == .file)
-            #expect(tree["many/f0.txt"] == nil && tree["many/f1.txt"]?.kind == .file)
-            try await fixture.expectHistoryMatchesDisk(folder.id)
         }
     }
 
@@ -543,24 +544,22 @@ struct SnapshotStoreTests {
 
     @Test("a 10,000-file baseline stays fast")
     func baselineSpeed() async throws {
-        try await StoreFixture.with { fixture in try await ExclusiveTestWork.run {
-            let root = fixture.watched
-            try await offPool {
-                for directory in 0..<100 {
-                    let path = root + "/d\(directory)"
-                    try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: false)
-                    for file in 0..<100 {
-                        try Data("file \(directory)-\(file)".utf8).write(to: URL(fileURLWithPath: path + "/f\(file).txt"))
+        try await TimingBudget.check(["10,000-file baseline": .init(cpu: .seconds(3 * timingSlack))]) { meter in
+            try await StoreFixture.with { fixture in
+                let root = fixture.watched
+                try await offPool {
+                    for directory in 0..<100 {
+                        let path = root + "/d\(directory)"
+                        try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: false)
+                        for file in 0..<100 {
+                            try Data("file \(directory)-\(file)".utf8).write(to: URL(fileURLWithPath: path + "/f\(file).txt"))
+                        }
                     }
                 }
+                let (_, result) = try await meter.measure("10,000-file baseline") { try await fixture.store.watch(fixture.watched) }
+                #expect(result.copied == 10_000)
             }
-            let start = ContinuousClock.now
-            let (_, result) = try await fixture.store.watch(fixture.watched)
-            let elapsed = ContinuousClock.now - start
-            #expect(result.copied == 10_000)
-            print("10,000-file baseline: \(elapsed)")
-            #expect(elapsed < .seconds(3 * timingSlack), "baseline took \(elapsed)")
-        } }
+        }
     }
 
     /// A capture of paths inside a folder that is renamed while it runs (the nightly mass rename on a

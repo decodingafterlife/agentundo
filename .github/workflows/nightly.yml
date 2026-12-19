@@ -6,7 +6,9 @@ name: Nightly safety
 # baseline, capture, restore and cleanup plus ten kills at random times per phase. The seeds and
 # kill points are listed in the run's summary.
 #
-# Runners and Xcode versions follow ci.yml: the minimum supported macOS and the release toolchain.
+# Runners and Xcode versions follow ci.yml: the minimum supported macOS and the release toolchain,
+# plus the current macOS (macos-26, Xcode 26.6), which runs here only, unit tests included, to keep
+# push CI to two macOS jobs.
 
 on:
   schedule:
@@ -28,6 +30,8 @@ jobs:
         include:
           - runner: macos-15
             xcode: "26.3"
+          - runner: macos-26
+            xcode: "26.6"
           - runner: xcode-27
             xcode: "27.2"
     env:
@@ -57,6 +61,11 @@ jobs:
           key: spm-${{ matrix.runner }}-xcode${{ matrix.xcode }}-${{ hashFiles('UndoKit/Package.resolved') }}
           restore-keys: |
             spm-${{ matrix.runner }}-xcode${{ matrix.xcode }}-
+
+      # macos-26 runs nowhere else, so its unit tests run here; the other runners run them on push.
+      - name: Engine unit tests (UndoKit)
+        if: matrix.runner == 'macos-26'
+        run: swift test --package-path UndoKit --skip UndoKitIntegrationTests
 
       # One at a time, as in ci.yml (a test's time limit runs while it waits for the test gate).
       - name: Integration tests at nightly size (UndoKit)

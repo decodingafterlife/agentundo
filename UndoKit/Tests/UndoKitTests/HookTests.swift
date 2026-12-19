@@ -50,21 +50,19 @@ struct HookTests {
 
     @Test("a Write of a 20 MB file is read well within the hook's budget", .exclusiveTestWork)
     func largeWrite() async throws {
-        let elapsed = try await ExclusiveTestWork.run {
-            try await offPool {
-                let content = String(repeating: "let x = \"a long line of source code\"\n", count: 540_000)
-                let json = try JSONSerialization.data(withJSONObject: [
-                    "session_id": "s", "hook_event_name": "PreToolUse", "tool_name": "Write", "cwd": "/p",
-                    "tool_input": ["file_path": "/p/big.swift", "content": content]])
-                #expect(json.count > 20_000_000)
-                let start = ContinuousClock.now
-                let payload = try HookPayload.parse(json)
-                #expect(payload.filePath == "/p/big.swift")
-                return ContinuousClock.now - start
+        try await TimingBudget.check(["20 MB Write payload parsed": .init(cpu: .seconds(1))]) { meter in
+            try await ExclusiveTestWork.run {
+                try await offPool {
+                    let content = String(repeating: "let x = \"a long line of source code\"\n", count: 540_000)
+                    let json = try JSONSerialization.data(withJSONObject: [
+                        "session_id": "s", "hook_event_name": "PreToolUse", "tool_name": "Write", "cwd": "/p",
+                        "tool_input": ["file_path": "/p/big.swift", "content": content]])
+                    #expect(json.count > 20_000_000)
+                    let payload = try meter.measureOnThread("20 MB Write payload parsed") { try HookPayload.parse(json) }
+                    #expect(payload.filePath == "/p/big.swift")
+                }
             }
         }
-        print("20 MB Write payload parsed in \(elapsed)")
-        #expect(elapsed < .seconds(1))
     }
 
     @Test("labels: the command's first line, shortened at a character boundary; the edited file relative to its folder; session start and turn end")

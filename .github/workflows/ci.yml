@@ -39,9 +39,8 @@ jobs:
           # Minimum supported macOS, with the newest Xcode on that image.
           - runner: macos-15
             xcode: "26.3"
-          # Current macOS.
-          - runner: macos-26
-            xcode: "26.6"
+          # Current macOS (macos-26, Xcode 26.6) runs in the nightly workflow only: macOS runners
+          # are scarce, and a third job per push left the others waiting for one.
           # Release toolchain (same Xcode as local development).
           - runner: xcode-27
             xcode: "27.2"

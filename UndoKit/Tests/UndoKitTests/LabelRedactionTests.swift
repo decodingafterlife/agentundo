@@ -94,17 +94,18 @@ struct LabelRedactionTests {
     @Test("a label takes the same small time for a 64 MB one-line command as for a short one",
           .exclusiveTestWork)
     func fast() async throws {
-        for size in [2_000_000, 64_000_000] {
-            // Built off the concurrency pool: 64 MB takes seconds on a CI runner, and a pool thread
-            // held that long made XPC replies in other tests miss their deadlines.
-            let (shown, elapsed) = try await offPool {
-                let command = String(repeating: "echo hello world && ", count: size / 20) + "TOKEN=x"
-                let start = ContinuousClock.now
-                let shown = label(command)
-                return (shown, ContinuousClock.now - start)
+        let sizes = [2_000_000, 64_000_000]
+        let limits = Dictionary(uniqueKeysWithValues: sizes.map { ("label of a \($0 / 1_000_000) MB command", TimingBudget.Limit(cpu: .milliseconds(100))) })
+        try await TimingBudget.check(limits) { meter in
+            for size in sizes {
+                // Built off the concurrency pool: 64 MB takes seconds on a CI runner, and a pool thread
+                // held that long made XPC replies in other tests miss their deadlines.
+                let shown = try await offPool {
+                    let command = String(repeating: "echo hello world && ", count: size / 20) + "TOKEN=x"
+                    return try meter.measureOnThread("label of a \(size / 1_000_000) MB command") { label(command) }
+                }
+                #expect(shown.hasPrefix("before: echo hello world && echo") && shown.hasSuffix("…"), "\(shown)")
             }
-            #expect(elapsed < .milliseconds(100), "\(size) bytes: \(elapsed)")
-            #expect(shown.hasPrefix("before: echo hello world && echo") && shown.hasSuffix("…"), "\(shown)")
         }
         // A newline past the window: the line is cut there; content before it in the window is the label.
         let (blankStart, spaces) = try await offPool {
