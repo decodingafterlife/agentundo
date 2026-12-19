@@ -8,21 +8,31 @@ import UndoTestSupport
 
 /// Fills the volume holding `directory` with one file (`filler`, grown if it exists), in 1 MB,
 /// then 4 KB, then 512-byte writes, until each size is refused with ENOSPC (any other error is
-/// thrown). Returns the file's path.
+/// thrown). APFS gives the space of deleted files back lazily (CI runners: about 1.8 MB came back
+/// after the volume was "full", so a small capture succeeded), so after each pass the volume is
+/// flushed (`F_FULLFSYNC` ends the transaction that frees it), and passes go on until one, after a
+/// pause, writes nothing. Returns the file's path.
 private func fillVolume(in directory: String) async throws -> String {
     let path = directory + "/filler"
     try await offPool {
         let fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw ScenarioFailure("open filler: \(String(cString: strerror(errno)))") }
         defer { close(fd) }
-        for size in [1 << 20, 4_096, 512] {
-            let chunk = [UInt8](repeating: 0xA5, count: size)
-            while true {
-                let written = chunk.withUnsafeBytes { write(fd, $0.baseAddress, size) }
-                if written > 0 { continue }
-                guard errno == ENOSPC else { throw ScenarioFailure("write filler: \(String(cString: strerror(errno)))") }
-                break
+        for pass in 1... {
+            var written = 0
+            for size in [1 << 20, 4_096, 512] {
+                let chunk = [UInt8](repeating: 0xA5, count: size)
+                while true {
+                    let count = chunk.withUnsafeBytes { write(fd, $0.baseAddress, size) }
+                    if count > 0 { written += count; continue }
+                    guard errno == ENOSPC else { throw ScenarioFailure("write filler: \(String(cString: strerror(errno)))") }
+                    break
+                }
             }
+            if written == 0 && pass > 1 { return }
+            guard pass < 20 else { throw ScenarioFailure("the volume still takes data after \(pass) passes (\(written) bytes in the last)") }
+            _ = fcntl(fd, F_FULLFSYNC)
+            usleep(200_000)
         }
     }
     return path
@@ -126,7 +136,23 @@ struct DiskFullTests {
         _ = try await fillVolume(in: fillerFolder)
 
         _ = await scenario.engine.handle(.checkpoint(path: scenario.folder, label: "on a full disk", sessionID: nil, agent: nil))
-        let failing = try await scenario.waitForState("failing")
+        let failing: FolderInfo
+        do {
+            failing = try await scenario.waitForState("failing")
+        } catch {
+            // Tells a volume that was not full from a folder copy recorded without its attribute.
+            let entries = try await journal.history(of: "labels").filter { $0.snapshotID > before.snapshot.id }
+            let copies = entries.map { entry -> String in
+                guard let stored = entry.storedPath else { return "no copy, issue \(String(describing: entry.issue))" }
+                var value = [UInt8](repeating: 0, count: 64)
+                let length = getxattr(scenario.locations.storeRoot.path + "/" + stored, "com.example.label",
+                                      &value, value.count, 0, XATTR_NOFOLLOW)
+                let attribute = length >= 0 ? String(decoding: value.prefix(length), as: UTF8.self) : "missing"
+                return "copy with com.example.label = \(attribute), issue \(String(describing: entry.issue))"
+            }
+            Issue.record("labels recorded on the full disk: \(copies.isEmpty ? "nothing" : copies.joined(separator: "; "))")
+            throw error
+        }
         #expect(failing.detail?.contains("the disk is full") == true, "\(failing.detail ?? "")")
         await scenario.engine.runTick()  // on a full disk: whatever it cannot write, it must not hang or damage anything
 
