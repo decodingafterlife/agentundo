@@ -569,13 +569,75 @@ struct Session {
         }
         checks.append(commandOnPath())
         checks.append(hookBreakerCheck())
+        let (hook, installation) = claudeHookCheck()
+        checks.append(hook)
+        checks.append(await claudeSessionCheck(installation: installation, agentAnswered: exit == .success))
         if exit == .success, checks.contains(where: { !$0.ok }) { exit = .failure }
         if json {
             context.out(JSONOutput.success(checks, ok: exit == .success, exitCode: exit == .success ? nil : exit.rawValue))
         } else {
-            context.out(checks.map { "\($0.ok ? "ok  " : "FAIL") \(shown($0.name)): \($0.detail)" }.joined(separator: "\n"))
+            context.out(checks.map { "\(!$0.ok ? "FAIL" : $0.warning ? "warn" : "ok  ") \(shown($0.name)): \($0.detail)" }
+                .joined(separator: "\n"))
         }
         return exit
+    }
+
+    /// Whether Claude Code's settings run this app's agentundo for each of our hook events.
+    private func claudeHookCheck() -> (DoctorCheck, ClaudeHookHealth.Installation) {
+        let path = ClaudeSettingsFile.location(home: context.home, environment: context.environment,
+                                               currentDirectory: context.currentDirectory)
+        let file = ClaudeSettingsFile(path: path, backupDirectory: "")
+        let settings: Result<ClaudeJSON?, ClaudeSettingsFile.Problem>
+        do { settings = .success(try file.readOnly()) } catch { settings = .failure(error) }
+        let current = try? installedExecutable()  // nil: not inside the app, so the right path is not known
+        return ClaudeHookHealth.hookCheck(settingsPath: path, settings: settings, current: current, shown: shown)
+    }
+
+    /// Claude Code sessions in the last 24 hours that the agent never heard from. Reads only the
+    /// names and modification times of the transcripts in Claude Code's projects folder. Run only
+    /// when the hook is installed as it should be (otherwise the hook check already says why) and
+    /// the agent answers; a warning, never a failure.
+    private func claudeSessionCheck(installation: ClaudeHookHealth.Installation, agentAnswered: Bool) async -> DoctorCheck {
+        let name = ClaudeHookHealth.sessionCheckName
+        guard context.checkClaudeSessions else { return DoctorCheck(name: name, ok: true, detail: "not checked: turned off") }
+        guard installation == .current else {
+            return DoctorCheck(name: name, ok: true, detail: "not checked: the hook is not installed as it should be")
+        }
+        guard agentAnswered else { return DoctorCheck(name: name, ok: true, detail: "not checked: the agent did not answer") }
+        let now = context.now()
+        let configDirectory = ClaudeSettingsFile.configDirectory(home: context.home, environment: context.environment,
+                                                                 currentDirectory: context.currentDirectory)
+        // Sessions before the hook was installed never ran it: look no further back than the
+        // settings file's last change (stat follows a symlinked file).
+        var since = now.addingTimeInterval(-ClaudeHookHealth.sessionWindow)
+        var info = stat()
+        if stat(configDirectory + "/settings.json", &info) == 0 {
+            since = max(since, Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec)
+                                    + TimeInterval(info.st_mtimespec.tv_nsec) / 1e9))
+        }
+        let scan: ClaudeHookHealth.Scan
+        do {
+            scan = try ClaudeHookHealth.scanTranscripts(projectsDirectory: configDirectory + "/projects", since: since)
+        } catch {
+            return DoctorCheck(name: name, ok: true, detail: "cannot read \(shown(configDirectory + "/projects")): \(error.localizedDescription)",
+                               warning: true)
+        }
+        let until = now.addingTimeInterval(-ClaudeHookHealth.sessionGrace)
+        var known: Set<String> = []
+        if !scan.transcripts.isEmpty {
+            do throws(CLIError) {
+                guard case .sessions(let sessions) = try await call(.sessions(limit: 10_000)) else {
+                    return DoctorCheck(name: name, ok: true, detail: "not checked: the agent gave an unexpected answer", warning: true)
+                }
+                known = Set(sessions.map { $0.sessionID.lowercased() })
+            } catch {
+                return DoctorCheck(name: name, ok: true, detail: "not checked: \(error.message)", warning: true)
+            }
+        }
+        let silent = ClaudeHookHealth.sessionsWithoutHooks(scan.transcripts, known: known, since: since, until: until)
+        let checked = scan.transcripts.filter { $0.modified <= until }.count
+        return ClaudeHookHealth.sessionCheck(silent: silent, checked: checked, unreadable: scan.unreadable,
+                                             setting: context.claudeSessionCheckOff, when: when, shown: shown)
     }
 
     /// The hook's circuit breaker, read from its file: open means the agent stopped answering hooks.

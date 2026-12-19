@@ -10,6 +10,8 @@ public enum AgentInfoKey {
     public static let clientRequirement = "AUClientRequirement"
     /// File name of the agent's launchd plist in `Contents/Library/LaunchAgents` (app only).
     public static let launchAgentPlistName = "AUAgentPlistName"
+    /// The app's bundle identifier, whose preferences hold the user's settings (CLI only).
+    public static let appBundleIdentifier = "AUAppBundleIdentifier"
 }
 
 /// Reads the Info.plist of the running executable.

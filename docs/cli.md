@@ -17,7 +17,7 @@ itself. `agentundo help` and `agentundo <command> -h` print the same reference a
 | `checkpoint <folder\|path> [--label TEXT]` | Records the folder's state now, including changes made just before, and prints the checkpoint id. |
 | `sessions [--limit N]` | Agent sessions (Claude Code), newest first (20 by default): when each ran, its hook events (missed ones too), its checkpoints and folders, and how many paths changed in those folders between its first and last hook event, by anything (the history cannot tell who made a change). |
 | `hooks install\|uninstall claude-code` | Adds AgentUndo's hook to Claude Code's settings (`$CLAUDE_CONFIG_DIR/settings.json`, else `~/.claude/settings.json`), or removes it. Other hooks and settings are never changed or reordered; the file is backed up first (the last five, in AgentUndo's data folder); a file that is not valid JSON is refused. Run install again after moving the app: it updates the path. |
-| `doctor` | Checks the agent, each folder, the free space, and which `agentundo` the shell runs. |
+| `doctor` | Checks the agent, each folder, the free space, which `agentundo` the shell runs, and the Claude Code hook (see below). Fails on a problem; a warning alone does not fail it. |
 | `help [command]`, `version` | Help and versions (this tool's and the agent's). |
 
 Every command takes `--json` and `-h`.
@@ -69,6 +69,22 @@ Confirmation:
 
 The current state is saved before anything changes, and the result ends with the command that
 undoes the restore: `agentundo restore <paths> --at before-restore:<id>`.
+
+### doctor and the Claude Code hook
+
+`doctor` fails if the installed hook runs another copy of `agentundo` than this app's (after the
+app was moved: run `agentundo hooks install claude-code` again), lacks one of its events, or if
+Claude Code's `disableAllHooks` is set; a hook that is not installed is a warning.
+
+It also warns about Claude Code sessions of the last 24 hours that sent the hook no event, so their
+changes have no checkpoints. Claude Code runs no hooks when started with `--bare`, in a folder
+whose workspace trust has not been accepted, or when `disableAllHooks` is set in any of its
+settings files. The check reads only the names and modification times of the session files in
+Claude Code's `projects` folder, never their contents. To turn it off:
+
+```sh
+defaults write io.github.decodingafterlife.agentundo CheckClaudeSessionsWithoutHooks -bool false
+```
 
 ## Output
 

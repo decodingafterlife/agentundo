@@ -28,6 +28,13 @@ public struct CLIContext: Sendable {
     public var spoolDirectory: URL?
     /// The environment (`CLAUDE_CONFIG_DIR` moves Claude Code's settings).
     public var environment: [String: String] = [:]
+    /// The user's setting for `doctor`'s check of Claude Code sessions that sent no hook events
+    /// (on unless turned off in the app's preferences).
+    public var checkClaudeSessions = true
+    /// The command that turns that check off, shown with its warning.
+    public var claudeSessionCheckOff = "defaults write <the app's bundle identifier> \(claudeSessionCheckSetting) -bool false"
+    /// The preference key of that setting.
+    public static let claudeSessionCheckSetting = "CheckClaudeSessionsWithoutHooks"
 
     public init(out: @escaping @Sendable (String) -> Void, err: @escaping @Sendable (String) -> Void,
                 readLine: @escaping @Sendable () async -> String?, isInteractive: Bool, stderrIsTerminal: Bool,

@@ -102,6 +102,11 @@
   A generous wall-clock limit still catches hangs, and every attempt prints both times. Tests of a
   deadline (the hook giving up in time) still measure wall-clock time. The current macOS (macos-26)
   now runs in the nightly workflow only, unit tests included, so push CI waits for fewer runners.
+- `agentundo doctor` checks the Claude Code hook: it fails if the installed hook runs another copy
+  of `agentundo` than this app's (the app was moved), lacks one of its events, or if
+  `disableAllHooks` is set. It warns about Claude Code sessions of the last 24 hours that sent the
+  hook no event (`--bare`, workspace trust not accepted, `disableAllHooks` in another settings
+  file), reading only the names and dates of Claude Code's session files; a setting turns that off.
 - Checkpoint labels made from commands mask likely secrets (secret-named variables and flags,
   Authorization and Bearer values, URL passwords, known token formats, long key-like strings).
 - An approximate checkpoint keeps why it is approximate (a marker that came late, lost events, a

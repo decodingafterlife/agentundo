@@ -119,7 +119,11 @@ enum Help {
             Usage: agentundo doctor
 
             Checks the background agent, each watched folder (watching, on the store's disk), free
-            space, and which agentundo your shell runs.
+            space, which agentundo your shell runs, and the Claude Code hook: that it runs this app's
+            agentundo for every event, and (a warning only) that every Claude Code session of the last
+            24 hours sent it events. That check reads only the names and dates of Claude Code's
+            session files; turn it off with
+            defaults write <the app's bundle identifier> CheckClaudeSessionsWithoutHooks -bool false
             """,
         "help": """
             Usage: agentundo help [command]

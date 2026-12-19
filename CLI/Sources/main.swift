@@ -77,6 +77,12 @@ var context = CLIContext(
     setInterruptNote: { note in interruptNote.withLock { $0 = note } },
     spoolDirectory: MissedCheckpointSpool.defaultDirectory())
 context.environment = environment
+// The user's settings live in the app's preferences (the app will show them; `defaults` sets them).
+if let app = RuntimeInfo.string(AgentInfoKey.appBundleIdentifier) {
+    context.claudeSessionCheckOff = "defaults write \(app) \(CLIContext.claudeSessionCheckSetting) -bool false"
+    let value = CFPreferencesCopyAppValue(CLIContext.claudeSessionCheckSetting as CFString, app as CFString)
+    if let enabled = value as? Bool { context.checkClaudeSessions = enabled }
+}
 
 guard let service = RuntimeInfo.string(AgentInfoKey.machServiceName) else {
     FileHandle.standardError.write(Data("agentundo: this copy has no agent service name in its Info.plist; run the agentundo inside AgentUndo.app\n".utf8))

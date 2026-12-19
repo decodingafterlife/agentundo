@@ -54,11 +54,15 @@ struct ClaudeSettingsFile {
     }
 
     static func location(home: String, environment: [String: String], currentDirectory: String) -> String {
+        configDirectory(home: home, environment: environment, currentDirectory: currentDirectory) + "/settings.json"
+    }
+
+    /// Claude Code's configuration folder: `CLAUDE_CONFIG_DIR`, else `~/.claude`.
+    static func configDirectory(home: String, environment: [String: String], currentDirectory: String) -> String {
         if let directory = environment["CLAUDE_CONFIG_DIR"], !directory.isEmpty {
-            let absolute = directory.hasPrefix("/") ? directory : currentDirectory + "/" + directory
-            return absolute + "/settings.json"
+            return directory.hasPrefix("/") ? directory : currentDirectory + "/" + directory
         }
-        return home + "/.claude/settings.json"
+        return home + "/.claude"
     }
 
     struct Outcome: Equatable {

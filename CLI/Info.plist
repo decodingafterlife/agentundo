@@ -13,5 +13,7 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>AUAgentMachServiceName</key>
 	<string>$(AGENT_MACH_SERVICE)</string>
+	<key>AUAppBundleIdentifier</key>
+	<string>$(APP_BUNDLE_ID)</string>
 </dict>
 </plist>

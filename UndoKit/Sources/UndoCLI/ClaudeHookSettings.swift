@@ -76,10 +76,16 @@ enum ClaudeHookSettings {
 
     /// The executable paths our installed handlers name, in file order (for `doctor`).
     static func installedExecutables(in root: ClaudeJSON) -> [String] {
+        executablesByEvent(in: root).flatMap(\.paths)
+    }
+
+    /// Per event in the file, in file order, the executable paths our handlers there name.
+    static func executablesByEvent(in root: ClaudeJSON) -> [(event: String, paths: [String])] {
         guard let hooks = root["hooks"], case .object(let events) = hooks else { return [] }
-        var paths: [String] = []
+        var result: [(event: String, paths: [String])] = []
         for event in events {
             guard case .array(let groups) = event.value else { continue }
+            var paths: [String] = []
             for group in groups {
                 guard case .array(let handlers)? = group["hooks"] else { continue }
                 for handler in handlers {
@@ -88,8 +94,9 @@ enum ClaudeHookSettings {
                     }
                 }
             }
+            result.append((event.key, paths))
         }
-        return paths
+        return result
     }
 
     /// Checks the types on the way to our entries: the document, `hooks`, each event's list, its

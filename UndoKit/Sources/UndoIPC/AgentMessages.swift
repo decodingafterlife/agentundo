@@ -456,11 +456,25 @@ public struct DoctorCheck: Codable, Sendable, Equatable {
     public var name: String
     public var ok: Bool
     public var detail: String
+    /// Worth a look, but not a failure: shown as a warning, `ok` stays true and `doctor` still
+    /// succeeds. Absent in older agents' answers (false).
+    public var warning: Bool
 
-    public init(name: String, ok: Bool, detail: String) {
+    public init(name: String, ok: Bool, detail: String, warning: Bool = false) {
         self.name = name
         self.ok = ok
         self.detail = detail
+        self.warning = warning
+    }
+
+    private enum CodingKeys: String, CodingKey { case name, ok, detail, warning }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decode(String.self, forKey: .name)
+        ok = try container.decode(Bool.self, forKey: .ok)
+        detail = try container.decode(String.self, forKey: .detail)
+        warning = try container.decodeIfPresent(Bool.self, forKey: .warning) ?? false
     }
 }
 
